@@ -6,6 +6,7 @@ import stat
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .i18n import tr
 from .isolation import CREDENTIAL_ENV_VARS, RUNTIME_ENV_VARS, TRANSPORT_ENV_VARS
 from .modal_cli import MINIMUM_VERSION, ModalCli
 from .toml_config import active_profiles
@@ -22,37 +23,49 @@ def run_doctor(cockpit: ModalCockpit, *, fix_permissions: bool = False) -> list[
 
     modal_path = ModalCli.executable()
     if modal_path:
-        add("ok", "modal-cli", f"Modal CLI найден: {modal_path}")
+        add("ok", "modal-cli", tr("Modal CLI found: {modal_path}", modal_path=modal_path))
         try:
             version = ModalCli.read_version(modal_path)
             if version is not None:
                 text = ".".join(str(part) for part in version)
                 if version >= MINIMUM_VERSION:
-                    add("ok", "modal-cli-version", f"Modal CLI version: {text}")
+                    add("ok", "modal-cli-version", tr("Modal CLI version: {version}", version=text))
                 else:
-                    add("warn", "modal-cli-version", f"Modal CLI {text} старше рекомендуемого 1.6.x")
+                    add("warn", "modal-cli-version", tr(
+                        "Modal CLI {version} is older than the recommended 1.6.x",
+                        version=text,
+                    ))
             else:
-                add("warn", "modal-cli-version", "не удалось определить версию Modal CLI")
+                add("warn", "modal-cli-version", tr("could not determine the Modal CLI version"))
         except Exception as exc:  # noqa: BLE001
-            add("warn", "modal-cli-version", f"не удалось определить версию Modal CLI: {exc}")
+            add("warn", "modal-cli-version", tr("could not determine the Modal CLI version: {exc}", exc=exc))
     else:
-        add("warn", "modal-cli", "Modal CLI не найден в PATH; ядро переключения всё равно работает")
+        add("warn", "modal-cli", tr("Modal CLI not found in PATH; account switching still works"))
 
     try:
         cfg = cockpit._load_config()
         if cfg.exists:
-            add("ok", "config-readable", f"Modal config читается: {cockpit.config_path}")
+            add("ok", "config-readable", tr(
+                "Modal config is readable: {config_path}",
+                config_path=cockpit.config_path,
+            ))
         else:
-            add("warn", "config-missing", f"Modal config отсутствует: {cockpit.config_path}")
+            add("warn", "config-missing", tr(
+                "Modal config is missing: {config_path}",
+                config_path=cockpit.config_path,
+            ))
         actives = active_profiles(cfg.data)
         if len(actives) == 1:
-            add("ok", "active-profile", f"активный профиль: {actives[0]}")
+            add("ok", "active-profile", tr("active profile: {profile}", profile=actives[0]))
         elif len(actives) > 1:
-            add("error", "active-profile", "активно больше одного профиля: " + ", ".join(actives))
+            add("error", "active-profile", tr(
+                "more than one profile is active: {profiles}",
+                profiles=", ".join(actives),
+            ))
         elif len(cfg.data) > 1:
-            add("error", "active-profile", "профилей несколько, но ни один не активен")
+            add("error", "active-profile", tr("there are several profiles but none is active"))
         else:
-            add("warn", "active-profile", "активный профиль явно не задан")
+            add("warn", "active-profile", tr("the active profile is not set explicitly"))
     except Exception as exc:  # noqa: BLE001
         add("error", "config-readable", str(exc))
         cfg = None  # type: ignore[assignment]
@@ -62,24 +75,30 @@ def run_doctor(cockpit: ModalCockpit, *, fix_permissions: bool = False) -> list[
         if mode & 0o077:
             if fix_permissions:
                 os.chmod(cockpit.config_path, 0o600)
-                add("ok", "config-permissions", "права Modal config исправлены на 0600")
+                add("ok", "config-permissions", tr("Modal config permissions fixed to 0600"))
             else:
-                add("warn", "config-permissions", f"права Modal config слишком широкие: {oct(mode)}; рекомендуется 0600")
+                add("warn", "config-permissions", tr(
+                    "Modal config permissions are too open: {mode}; 0600 is recommended",
+                    mode=oct(mode),
+                ))
         else:
-            add("ok", "config-permissions", "права Modal config приватные")
+            add("ok", "config-permissions", tr("Modal config permissions are private"))
 
     try:
         cockpit.store.ensure_layout()
         index = cockpit.store.load_index()
-        add("ok", "store-index", f"аккаунтов в реестре: {len(index['accounts'])}")
+        add("ok", "store-index", tr("accounts in the registry: {count}", count=len(index['accounts'])))
         for alias in sorted(index["accounts"]):
             try:
                 account = cockpit.store.load_account(alias)
                 profile = account["modal_profile"]
                 if cfg is not None and cfg.exists and profile not in cfg.data:
-                    add("warn", f"account:{alias}", "профиль отсутствует в Modal config, но будет восстановлен из снапшота при switch")
+                    add("warn", f"account:{alias}", tr(
+                        "the profile is missing from Modal config but will be restored from the snapshot "
+                        "on switch"
+                    ))
                 else:
-                    add("ok", f"account:{alias}", "зашифрованный снапшот читается")
+                    add("ok", f"account:{alias}", tr("the encrypted snapshot is readable"))
             except Exception as exc:  # noqa: BLE001
                 add("error", f"account:{alias}", str(exc))
     except Exception as exc:  # noqa: BLE001
@@ -93,8 +112,12 @@ def run_doctor(cockpit: ModalCockpit, *, fix_permissions: bool = False) -> list[
         add(
             "warn",
             "config-temp-files",
-            f"рядом с Modal config остались plaintext временные файлы прерванной записи: {len(config_leftovers)} "
-            f"({', '.join(path.name for path in config_leftovers[:3])}); удалите их вручную",
+            tr(
+                "plaintext temporary files from an interrupted write remain next to Modal config: {count} "
+                "({names}); remove them manually",
+                count=len(config_leftovers),
+                names=", ".join(path.name for path in config_leftovers[:3]),
+            ),
         )
     try:
         backup_count = sum(1 for _ in cockpit.store.backups_dir.glob("*.mcbackup"))
@@ -104,8 +127,11 @@ def run_doctor(cockpit: ModalCockpit, *, fix_permissions: bool = False) -> list[
         add(
             "ok",
             "backups",
-            f"encrypted backups: {backup_count}; старые credentials в них остаются расшифровываемыми, "
-            "лишние удаляются командой `modal-cockpit backups --prune --keep N`",
+            tr(
+                "encrypted backups: {backup_count}; old credentials in them stay decryptable, remove extra "
+                "ones with `modal-cockpit backups --prune --keep N`",
+                backup_count=backup_count,
+            ),
         )
 
     tmp_dir = cockpit.store.root / "tmp"
@@ -117,17 +143,20 @@ def run_doctor(cockpit: ModalCockpit, *, fix_permissions: bool = False) -> list[
                 for path in tmp_dir.glob(pattern)
             )
         except OSError as exc:
-            add("warn", "temporary-files", f"не удалось проверить temporary directories: {exc}")
+            add("warn", "temporary-files", tr("could not check temporary directories: {exc}", exc=exc))
         else:
             if stale:
                 add(
                     "warn",
                     "temporary-files",
-                    f"найдены остатки plaintext temporary directories: {len(stale)}; "
-                    "проверьте и удалите их вручную",
+                    tr(
+                        "leftover plaintext temporary directories found: {count}; inspect and remove them "
+                        "manually",
+                        count=len(stale),
+                    ),
                 )
             else:
-                add("ok", "temporary-files", "остатков plaintext temporary directories нет")
+                add("ok", "temporary-files", tr("no leftover plaintext temporary directories"))
         try:
             journals = sorted(tmp_dir.glob("transfer-journal-*.json"))
         except OSError:
@@ -138,7 +167,10 @@ def run_doctor(cockpit: ModalCockpit, *, fix_permissions: bool = False) -> list[
                 pid = payload.get("pid")
                 parent = payload.get("staging_parent")
             except (OSError, ValueError):
-                add("warn", "transfer-journal", f"повреждённый transfer journal: {journal.name}; удалите вручную")
+                add("warn", "transfer-journal", tr(
+                    "damaged transfer journal: {name}; remove it manually",
+                    name=journal.name,
+                ))
                 continue
             pid_alive = False
             if isinstance(pid, int) and pid > 0 and os.name == "posix":
@@ -163,36 +195,50 @@ def run_doctor(cockpit: ModalCockpit, *, fix_permissions: bool = False) -> list[
                     )
                 except OSError:
                     pass
-            detail = f" в {parent}: {', '.join(leftovers[:5])}" if leftovers else ""
+            detail = tr(
+                " in {parent}: {names}",
+                parent=parent,
+                names=", ".join(leftovers[:5]),
+            ) if leftovers else ""
             add(
                 "warn",
                 "transfer-journal",
-                f"обнаружен прерванный transfer (journal {journal.name}){detail}; "
-                "проверьте и удалите остатки staging и journal вручную",
+                tr(
+                    "interrupted transfer detected (journal {name}){detail}; inspect and remove leftover "
+                    "staging and the journal manually",
+                    name=journal.name,
+                    detail=detail,
+                ),
             )
 
     if os.environ.get("MODAL_PROFILE"):
         add(
             "warn",
             "env-profile",
-            f"MODAL_PROFILE={os.environ['MODAL_PROFILE']!r} переопределяет активный профиль из файла в текущем shell",
+            tr(
+                "MODAL_PROFILE={profile!r} overrides the active file profile in this shell",
+                profile=os.environ["MODAL_PROFILE"],
+            ),
         )
     else:
-        add("ok", "env-profile", "MODAL_PROFILE не переопределяет активный профиль")
+        add("ok", "env-profile", tr("MODAL_PROFILE does not override the active profile"))
 
     env_overrides = [name for name in CREDENTIAL_ENV_VARS if os.environ.get(name)]
     if env_overrides:
         add(
             "warn",
             "env-overrides",
-            "переменные окружения переопределяют профили Modal: " + ", ".join(env_overrides),
+            tr("environment variables override Modal profiles: {names}", names=', '.join(env_overrides)),
         )
     else:
-        add("ok", "env-overrides", "credential env overrides не установлены")
+        add("ok", "env-overrides", tr("no credential environment overrides are set"))
 
     transport_env = [name for name in TRANSPORT_ENV_VARS + RUNTIME_ENV_VARS if os.environ.get(name)]
     if transport_env:
-        add("warn", "env-transport", "установлены transport env overrides: " + ", ".join(transport_env))
+        add("warn", "env-transport", tr(
+            "transport environment overrides are set: {names}",
+            names=", ".join(transport_env),
+        ))
     else:
-        add("ok", "env-transport", "transport env overrides не установлены")
+        add("ok", "env-transport", tr("no transport environment overrides are set"))
     return checks

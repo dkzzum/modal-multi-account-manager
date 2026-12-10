@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .atomic import _fsync_dir
 from .errors import CryptoError
+from .i18n import tr
 
 KEY_ID = "local-file-v1"
 ALGORITHM = "AES-256-GCM"
@@ -31,7 +32,7 @@ def _b64d(value: str, field: str) -> bytes:
     try:
         return base64.b64decode(value.encode("ascii"), validate=True)
     except Exception as exc:
-        raise CryptoError(f"повреждённое поле {field} в зашифрованном файле") from exc
+        raise CryptoError(tr("damaged field {field} in the encrypted file", field=field)) from exc
 
 
 class LocalCipher:
@@ -59,7 +60,13 @@ class LocalCipher:
             except FileExistsError:
                 pass
             except OSError as exc:
-                raise CryptoError(f"файловая система не позволяет создать ключ {self.key_path}: {exc}") from exc
+                raise CryptoError(
+                    tr(
+                        "the filesystem does not allow creating key {key_path}: {exc}",
+                        key_path=self.key_path,
+                        exc=exc,
+                    )
+                ) from exc
             else:
                 _fsync_dir(self.key_path.parent)
         finally:
@@ -73,16 +80,21 @@ class LocalCipher:
             raw = self.key_path.read_text(encoding="utf-8").strip()
             key = base64.b64decode(raw.encode("ascii"), validate=True)
         except Exception as exc:
-            raise CryptoError(f"не удалось прочитать ключ шифрования {self.key_path}") from exc
+            raise CryptoError(tr("failed to read encryption key {key_path}", key_path=self.key_path)) from exc
         if len(key) != 32:
-            raise CryptoError(f"ключ шифрования {self.key_path} имеет неверную длину")
+            raise CryptoError(tr("encryption key {key_path} has the wrong length", key_path=self.key_path))
         return key
 
     def _load_or_create_key(self) -> bytes:
         if self.key_path.exists():
             key = self._read_key_file()
             if self._key is not None and self._key != key:
-                raise CryptoError(f"ключ шифрования {self.key_path} изменился во время работы процесса")
+                raise CryptoError(
+                    tr(
+                        "encryption key {key_path} changed while the process was running",
+                        key_path=self.key_path,
+                    )
+                )
         else:
             encoded = _b64e(self._key or secrets.token_bytes(32))
             self._create_key_file_once(encoded)
@@ -118,24 +130,34 @@ class LocalCipher:
         try:
             envelope = json.loads(envelope_text)
         except json.JSONDecodeError as exc:
-            raise CryptoError("зашифрованный файл не является корректным JSON envelope") from exc
+            raise CryptoError(tr("the encrypted file is not a valid JSON envelope")) from exc
         if not isinstance(envelope, dict):
-            raise CryptoError("зашифрованный файл имеет неверный формат")
+            raise CryptoError(tr("the encrypted file has the wrong format"))
         if envelope.get("version") != VERSION or envelope.get("algorithm") != ALGORITHM:
-            raise CryptoError("неподдерживаемая версия или алгоритм шифрования")
+            raise CryptoError(tr("unsupported encryption version or algorithm"))
         if envelope.get("key_id") != KEY_ID:
-            raise CryptoError("неподдерживаемый источник ключа шифрования")
+            raise CryptoError(tr("unsupported encryption key source"))
         kind = envelope.get("kind")
         if not isinstance(kind, str) or not kind:
-            raise CryptoError("в зашифрованном файле отсутствует kind")
+            raise CryptoError(tr("the encrypted file has no kind"))
         if expected_kind is not None and kind != expected_kind:
-            raise CryptoError(f"ожидался зашифрованный объект {expected_kind}, получен {kind}")
+            raise CryptoError(
+                tr(
+                    "expected encrypted object {expected_kind}, got {kind}",
+                    expected_kind=expected_kind,
+                    kind=kind,
+                )
+            )
         nonce = _b64d(str(envelope.get("nonce", "")), "nonce")
         ciphertext = _b64d(str(envelope.get("ciphertext", "")), "ciphertext")
         if len(nonce) != 12:
-            raise CryptoError("nonce в зашифрованном файле имеет неверную длину")
+            raise CryptoError(tr("the nonce in the encrypted file has the wrong length"))
         key = self._load_or_create_key()
         try:
             return AESGCM(key).decrypt(nonce, ciphertext, self._aad(kind))
         except InvalidTag as exc:
-            raise CryptoError("не удалось расшифровать файл: ключ не подходит или файл повреждён") from exc
+            raise CryptoError(
+                tr(
+                    "failed to decrypt the file: the key does not match or the file is damaged",
+                )
+            ) from exc

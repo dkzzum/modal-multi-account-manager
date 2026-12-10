@@ -12,6 +12,7 @@ from typing import Any
 from .atomic import ensure_private_dir, exclusive_lock, write_text_atomic
 from .crypto import LocalCipher, utc_now
 from .errors import CryptoError, StoreError
+from .i18n import tr
 
 INDEX_VERSION = 1
 ACCOUNT_KIND = "modal-profile"
@@ -72,17 +73,22 @@ def canonical_json_bytes(value: Any) -> bytes:
 
 def validate_name(value: str, *, label: str) -> str:
     if value != value.strip():
-        raise StoreError(f"{label} не должно содержать leading/trailing whitespace")
+        raise StoreError(tr("{label}: leading or trailing whitespace is not allowed", label=label))
     if not value:
-        raise StoreError(f"{label} не может быть пустым")
+        raise StoreError(tr("{label}: the value must not be empty", label=label))
     if len(value) > 256:
-        raise StoreError(f"{label} слишком длинный (максимум 256 символов)")
+        raise StoreError(tr("{label}: the value is too long (256 characters at most)", label=label))
     if any(ord(ch) < 32 or ch == "\x7f" for ch in value):
-        raise StoreError(f"{label} не может содержать управляющие символы")
+        raise StoreError(tr("{label}: control characters are not allowed", label=label))
     try:
         value.encode("utf-8")
     except UnicodeEncodeError as exc:
-        raise StoreError(f"{label} содержит символы, не представимые в UTF-8") from exc
+        raise StoreError(
+            tr(
+                "{label}: the value has characters that cannot be encoded as UTF-8",
+                label=label,
+            )
+        ) from exc
     return value
 
 
@@ -135,12 +141,28 @@ class Store:
         try:
             data = json.loads(self.index_path.read_text(encoding="utf-8"))
         except Exception as exc:
-            raise StoreError(f"не удалось прочитать индекс аккаунтов {self.index_path}: {exc}") from exc
+            raise StoreError(
+                tr(
+                    "failed to read the account index {index_path}: {exc}",
+                    index_path=self.index_path,
+                    exc=exc,
+                )
+            ) from exc
         if not isinstance(data, dict) or data.get("version") != INDEX_VERSION or not isinstance(data.get("accounts"), dict):
-            raise StoreError(f"индекс аккаунтов {self.index_path} повреждён или имеет неподдерживаемую версию")
+            raise StoreError(
+                tr(
+                    "the account index {index_path} is damaged or has an unsupported version",
+                    index_path=self.index_path,
+                )
+            )
         for alias, meta in data["accounts"].items():
             if not isinstance(alias, str) or not isinstance(meta, dict) or not isinstance(meta.get("modal_profile"), str) or not isinstance(meta.get("file"), str):
-                raise StoreError(f"индекс аккаунтов {self.index_path} содержит повреждённую metadata")
+                raise StoreError(
+                    tr(
+                        "the account index {index_path} has damaged metadata",
+                        index_path=self.index_path,
+                    )
+                )
         data.setdefault("current_account", None)
         return data
 
@@ -172,8 +194,12 @@ class Store:
         existing = self.find_alias_by_profile(modal_profile)
         if existing is not None and existing != alias:
             raise StoreError(
-                f"Modal profile {modal_profile!r} уже привязан к аккаунту {existing!r}; "
-                "дублирующие alias не поддерживаются"
+                tr(
+                    "Modal profile {modal_profile!r} is already bound to account {existing!r}; duplicate "
+                    "aliases are not supported",
+                    modal_profile=modal_profile,
+                    existing=existing,
+                )
             )
 
     def save_account(
@@ -184,10 +210,10 @@ class Store:
         *,
         mark_switched: bool = False,
     ) -> dict[str, Any]:
-        alias = validate_name(alias, label="имя аккаунта")
-        modal_profile = validate_name(modal_profile, label="имя Modal profile")
+        alias = validate_name(alias, label=tr("account name"))
+        modal_profile = validate_name(modal_profile, label=tr("Modal profile name"))
         if not isinstance(section, dict):
-            raise StoreError("секция профиля должна быть объектом")
+            raise StoreError(tr("the profile section must be an object"))
         self.ensure_layout()
         self._validate_unique_profile(alias, modal_profile)
 
@@ -229,33 +255,33 @@ class Store:
         return copy.deepcopy(metadata)
 
     def load_account(self, alias: str) -> dict[str, Any]:
-        alias = validate_name(alias, label="имя аккаунта")
+        alias = validate_name(alias, label=tr("account name"))
         path = self.account_path(alias)
         if not path.exists():
-            raise StoreError(f"аккаунт {alias!r} не найден в modal-cockpit")
+            raise StoreError(tr("account {alias!r} not found in modal-cockpit", alias=alias))
         try:
             plaintext = self.cipher.decrypt(path.read_text(encoding="utf-8"), expected_kind=ACCOUNT_KIND)
             payload = decode_json_value(json.loads(plaintext.decode("utf-8")))
         except CryptoError:
             raise
         except Exception as exc:
-            raise StoreError(f"не удалось разобрать зашифрованный аккаунт {alias!r}") from exc
+            raise StoreError(tr("failed to parse encrypted account {alias!r}", alias=alias)) from exc
         if not isinstance(payload, dict) or payload.get("schema_version") not in (1, 2):
-            raise StoreError(f"зашифрованный аккаунт {alias!r} имеет неподдерживаемую версию")
+            raise StoreError(tr("encrypted account {alias!r} has an unsupported version", alias=alias))
         if (
             payload.get("alias") != alias
             or not isinstance(payload.get("modal_profile"), str)
             or not payload.get("modal_profile")
             or not isinstance(payload.get("section"), dict)
         ):
-            raise StoreError(f"зашифрованный аккаунт {alias!r} повреждён")
+            raise StoreError(tr("encrypted account {alias!r} is damaged", alias=alias))
         return payload
 
     def delete_account(self, alias: str) -> None:
-        alias = validate_name(alias, label="имя аккаунта")
+        alias = validate_name(alias, label=tr("account name"))
         index = self.load_index()
         if alias not in index["accounts"]:
-            raise StoreError(f"аккаунт {alias!r} не найден в modal-cockpit")
+            raise StoreError(tr("account {alias!r} not found in modal-cockpit", alias=alias))
         del index["accounts"][alias]
         if index.get("current_account") == alias:
             index["current_account"] = None
@@ -265,7 +291,7 @@ class Store:
     def set_current_account(self, alias: str | None) -> None:
         index = self.load_index()
         if alias is not None and alias not in index["accounts"]:
-            raise StoreError(f"аккаунт {alias!r} не найден в modal-cockpit")
+            raise StoreError(tr("account {alias!r} not found in modal-cockpit", alias=alias))
         index["current_account"] = alias
         self.save_index(index)
 
@@ -292,17 +318,17 @@ class Store:
 
     def read_backup(self, backup_id: str) -> dict[str, Any]:
         if backup_id != Path(backup_id).name or not backup_id.endswith(".mcbackup"):
-            raise StoreError("некорректный идентификатор backup")
+            raise StoreError(tr("invalid backup identifier"))
         path = self.backups_dir / backup_id
         if not path.exists():
-            raise StoreError(f"backup {backup_id!r} не найден")
+            raise StoreError(tr("backup {backup_id!r} not found", backup_id=backup_id))
         try:
             plaintext = self.cipher.decrypt(path.read_text(encoding="utf-8"), expected_kind=BACKUP_KIND)
             payload = json.loads(plaintext.decode("utf-8"))
         except CryptoError:
             raise
         except Exception as exc:
-            raise StoreError(f"backup {backup_id!r} повреждён") from exc
+            raise StoreError(tr("backup {backup_id!r} is damaged", backup_id=backup_id)) from exc
         if (
             not isinstance(payload, dict)
             or payload.get("schema_version") != 1
@@ -310,17 +336,17 @@ class Store:
             or not isinstance(payload.get("sha256"), str)
             or not isinstance(payload.get("source_path"), str)
         ):
-            raise StoreError(f"backup {backup_id!r} имеет неверный формат")
+            raise StoreError(tr("backup {backup_id!r} has the wrong format", backup_id=backup_id))
         actual = hashlib.sha256(payload["text"].encode("utf-8")).hexdigest()
         if actual != payload["sha256"]:
-            raise StoreError(f"backup {backup_id!r} не прошёл проверку SHA-256")
+            raise StoreError(tr("backup {backup_id!r} failed the SHA-256 check", backup_id=backup_id))
         return payload
 
     def prune_backups(self, keep: int) -> list[str]:
         """Delete the oldest encrypted config backups, keeping the newest ``keep`` files."""
 
         if keep < 0:
-            raise StoreError("количество сохраняемых backups не может быть отрицательным")
+            raise StoreError(tr("the number of backups to keep cannot be negative"))
         self.ensure_layout()
         backups = sorted(path for path in self.backups_dir.glob("*.mcbackup") if path.is_file())
         doomed = backups[: max(0, len(backups) - keep)]

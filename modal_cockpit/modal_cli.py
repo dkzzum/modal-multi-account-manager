@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from typing import Any, Protocol
 
 from .errors import ExternalCommandError
+from .i18n import tr
 from .store import validate_name
 
 MINIMUM_VERSION = (1, 6, 0)
@@ -120,7 +121,11 @@ class ModalCli:
         try:
             return value.encode("utf-8").decode("unicode_escape")
         except UnicodeError as exc:
-            raise ExternalCommandError("modal volume ls вернул некорректно escaped filename") from exc
+            raise ExternalCommandError(
+                tr(
+                    "modal volume ls returned an incorrectly escaped filename",
+                )
+            ) from exc
 
     def run(
         self,
@@ -132,7 +137,11 @@ class ModalCli:
         self.accounts.ensure_profile_present(alias)
         modal = self.executable()
         if modal is None:
-            raise ExternalCommandError("Modal CLI не найден в PATH; установите modal перед transfer")
+            raise ExternalCommandError(
+                tr(
+                    "Modal CLI not found in PATH; install modal before running transfer",
+                )
+            )
         env = self.accounts.build_exec_environment(alias)
         command = [modal, *args]
         try:
@@ -150,7 +159,13 @@ class ModalCli:
                 returncode = self.run_streaming_redacted(command, env, alias)
                 completed = subprocess.CompletedProcess(command, returncode, stdout="", stderr="")
         except OSError as exc:
-            raise ExternalCommandError(f"не удалось запустить Modal CLI {modal!r}: {exc}") from exc
+            raise ExternalCommandError(
+                tr(
+                    "failed to run Modal CLI {modal!r}: {exc}",
+                    modal=modal,
+                    exc=exc,
+                )
+            ) from exc
         if completed.returncode != 0:
             operation = " ".join(args[:2]) or "command"
             detail = ""
@@ -159,9 +174,15 @@ class ModalCli:
                 if combined:
                     detail = ": " + combined[-1200:]
             else:
-                detail = "; вывод команды показан выше"
+                detail = tr("; the command output is shown above")
             raise ExternalCommandError(
-                f"modal {operation} завершился с кодом {completed.returncode} для аккаунта {alias!r}{detail}"
+                tr(
+                    "modal {operation} exited with code {returncode} for account {alias!r}{detail}",
+                    operation=operation,
+                    returncode=completed.returncode,
+                    alias=alias,
+                    detail=detail,
+                )
             )
         return completed
 
@@ -172,17 +193,17 @@ class ModalCli:
             capture_output=True,
         )
         if not (completed.stdout or "").strip():
-            raise ExternalCommandError("modal volume list вернул пустой stdout")
+            raise ExternalCommandError(tr("modal volume list returned empty stdout"))
         try:
             rows = json.loads(completed.stdout)
         except json.JSONDecodeError as exc:
-            raise ExternalCommandError("modal volume list вернул некорректный JSON") from exc
+            raise ExternalCommandError(tr("modal volume list returned invalid JSON")) from exc
         if not isinstance(rows, list):
-            raise ExternalCommandError("modal volume list вернул неожиданный JSON-формат")
+            raise ExternalCommandError(tr("modal volume list returned an unexpected JSON format"))
         names: list[str] = []
         for row in rows:
             if not isinstance(row, dict) or not isinstance(row.get("name"), str):
-                raise ExternalCommandError("modal volume list вернул неожиданную строку JSON")
+                raise ExternalCommandError(tr("modal volume list returned an unexpected JSON row"))
             names.append(row["name"])
         return sorted(names)
 
@@ -194,25 +215,25 @@ class ModalCli:
         path: str = "/",
         environment: str | None = None,
     ) -> list[dict[str, Any]]:
-        volume = validate_name(volume, label="имя Modal volume")
+        volume = validate_name(volume, label=tr("Modal volume name"))
         completed = self.run(
             alias,
             ["volume", "ls", "--json", *self.environment_args(environment), volume, path],
             capture_output=True,
         )
         if not (completed.stdout or "").strip():
-            raise ExternalCommandError("modal volume ls вернул пустой stdout")
+            raise ExternalCommandError(tr("modal volume ls returned empty stdout"))
         try:
             rows = json.loads(completed.stdout)
         except json.JSONDecodeError as exc:
-            raise ExternalCommandError("modal volume ls вернул некорректный JSON") from exc
+            raise ExternalCommandError(tr("modal volume ls returned invalid JSON")) from exc
         if not isinstance(rows, list):
-            raise ExternalCommandError("modal volume ls вернул неожиданный JSON-формат")
+            raise ExternalCommandError(tr("modal volume ls returned an unexpected JSON format"))
         for row in rows:
             if not isinstance(row, dict) or not isinstance(row.get("filename"), str) or not isinstance(row.get("type"), str):
-                raise ExternalCommandError("modal volume ls вернул неожиданную строку JSON")
+                raise ExternalCommandError(tr("modal volume ls returned an unexpected JSON row"))
         return rows
 
     def create_volume(self, alias: str, volume: str, *, environment: str | None = None) -> None:
-        volume = validate_name(volume, label="имя Modal volume")
+        volume = validate_name(volume, label=tr("Modal volume name"))
         self.run(alias, ["volume", "create", *self.environment_args(environment), volume], capture_output=True)

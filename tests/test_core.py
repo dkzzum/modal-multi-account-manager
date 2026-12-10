@@ -646,7 +646,7 @@ def test_transfer_volume_collision_requires_force(cockpit, tmp_path: Path, monke
         },
     )
 
-    with pytest.raises(CockpitError, match="уже содержит данные"):
+    with pytest.raises(CockpitError, match="already has data"):
         cockpit.transfer_volume("alpha", "beta", "data")
 
     result = cockpit.transfer_volume("alpha", "beta", "data", force=True)
@@ -718,7 +718,7 @@ def test_staging_tree_rejects_symlink_without_following_it(tmp_path: Path):
     staging.mkdir()
     (staging / "link").symlink_to(outside)
 
-    with pytest.raises(CockpitError, match="symlink/special"):
+    with pytest.raises(CockpitError, match="symlinks or special entries"):
         VolumeTransfer._inspect_staging_tree(staging)
 
     assert outside.read_text(encoding="utf-8") == "secret"
@@ -855,7 +855,7 @@ def test_transfer_all_volumes_preflights_later_collision_before_first_copy(cockp
         },
     )
 
-    with pytest.raises(CockpitError, match="уже содержит данные"):
+    with pytest.raises(CockpitError, match="already has data"):
         cockpit.transfer_volumes("alpha", "beta")
 
     state = json.loads(state_path.read_text(encoding="utf-8"))
@@ -894,14 +894,14 @@ def test_list_volume_names_fails_closed_on_malformed_json(cockpit, monkeypatch):
         stdout = "not-json"
 
     monkeypatch.setattr(cockpit.modal, "run", lambda *args, **kwargs: Completed())
-    with pytest.raises(ExternalCommandError, match="некорректный JSON"):
+    with pytest.raises(ExternalCommandError, match="invalid JSON"):
         cockpit.list_volume_names("alpha")
 
     class BadRows:
         stdout = '[{"no_name": "x"}]'
 
     monkeypatch.setattr(cockpit.modal, "run", lambda *args, **kwargs: BadRows())
-    with pytest.raises(ExternalCommandError, match="неожиданную строку JSON"):
+    with pytest.raises(ExternalCommandError, match="unexpected JSON row"):
         cockpit.list_volume_names("alpha")
 
 
@@ -1094,7 +1094,7 @@ def test_inventory_rejects_traversal_and_unsupported_entries(cockpit, tmp_path: 
         return [{"filename": path, "type": kind, "size": 1} for path, kind in entries]
 
     monkeypatch.setattr(cockpit.modal, "list_volume_entries", lambda *a, **k: rows([("../evil", "file")]))
-    with pytest.raises(CockpitError, match="небезопасный"):
+    with pytest.raises(CockpitError, match="unsafe"):
         cockpit.volumes.inventory_volume("alpha", "data", collision_root=tmp_path)
 
     monkeypatch.setattr(cockpit.modal, "list_volume_entries", lambda *a, **k: rows([("link", "link")]))
@@ -1114,7 +1114,7 @@ def test_inventory_rejects_case_and_unicode_collisions(cockpit, tmp_path: Path, 
         ],
     )
 
-    with pytest.raises(CockpitError, match="конфликтуют"):
+    with pytest.raises(CockpitError, match="collide on the local filesystem"):
         cockpit.volumes.inventory_volume("alpha", "data", collision_root=tmp_path)
 
 
@@ -1158,7 +1158,7 @@ def test_empty_modal_json_stdout_fails_closed(cockpit, monkeypatch):
         lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout="", stderr=""),
     )
 
-    with pytest.raises(ExternalCommandError, match="пустой stdout"):
+    with pytest.raises(ExternalCommandError, match="empty stdout"):
         cockpit.list_volume_names("alpha")
 
 
@@ -1385,7 +1385,7 @@ def test_backup_with_valid_envelope_but_wrong_digest_is_rejected(cockpit):
 
     with pytest.raises(StoreError):
         cockpit.store.read_backup(backup_id)
-    with pytest.raises(StoreError, match="идентификатор"):
+    with pytest.raises(StoreError, match="invalid backup identifier"):
         cockpit.store.read_backup("../backups/" + backup_id)
 
 
@@ -1417,7 +1417,7 @@ def test_names_with_unencodable_characters_are_rejected():
     from modal_cockpit.store import validate_name
 
     with pytest.raises(StoreError, match="UTF-8"):
-        validate_name("\ud800", label="имя аккаунта")
+        validate_name("\ud800", label="account name")
 
 
 def test_streaming_redaction_never_splits_a_secret_across_chunks(cockpit, tmp_path: Path, capfd):
@@ -1664,7 +1664,7 @@ def test_switch_supports_dotted_and_out_of_order_profile_tables(cockpit, config)
     assert after["alpha"].pop("active") is True
     assert before["beta"].pop("active") is True
     assert after == before
-    with pytest.raises(ConfigError, match="обычной секцией"):
+    with pytest.raises(ConfigError, match="one regular"):
         cockpit.switch("alpha", force_snapshot=True)
     assert read_toml(cockpit.config_path)["alpha"]["active"] is True
 

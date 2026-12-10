@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .errors import StoreError
+from .i18n import tr
 
 try:  # POSIX, including macOS and Linux
     import fcntl
@@ -59,7 +60,7 @@ def write_bytes_atomic(path: Path, data: bytes, *, mode: int = 0o600) -> None:
             pass
         if not isinstance(exc, Exception):
             raise
-        raise StoreError(f"не удалось атомарно записать {path}: {exc}") from exc
+        raise StoreError(tr("failed to write {path} atomically: {exc}", path=path, exc=exc)) from exc
 
 
 def write_text_atomic(path: Path, text: str, *, mode: int = 0o600) -> None:
@@ -77,12 +78,12 @@ def exclusive_lock(lock_path: Path, *, timeout_seconds: float = 10.0) -> Iterato
 
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     if fcntl is None:
-        raise StoreError("fcntl недоступен: modal-cockpit поддерживает только POSIX-системы")
+        raise StoreError(tr("fcntl is unavailable: modal-cockpit supports POSIX systems only"))
     try:
         fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
         os.fchmod(fd, 0o600)
     except OSError as exc:
-        raise StoreError(f"не удалось открыть lock {lock_path}: {exc}") from exc
+        raise StoreError(tr("failed to open lock {lock_path}: {exc}", lock_path=lock_path, exc=exc)) from exc
     handle = os.fdopen(fd, "a+b")
     locked = False
     try:
@@ -95,8 +96,12 @@ def exclusive_lock(lock_path: Path, *, timeout_seconds: float = 10.0) -> Iterato
             except BlockingIOError:
                 if time.monotonic() >= deadline:
                     raise StoreError(
-                        f"другой процесс modal-cockpit удерживает lock {lock_path} "
-                        f"дольше {timeout_seconds:.0f} секунд"
+                        tr(
+                            "another modal-cockpit process has held lock {lock_path} for more than "
+                            "{timeout_seconds:.0f} seconds",
+                            lock_path=lock_path,
+                            timeout_seconds=timeout_seconds,
+                        )
                     )
                 time.sleep(0.025)
         yield

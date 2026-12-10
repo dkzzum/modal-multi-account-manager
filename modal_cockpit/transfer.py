@@ -15,6 +15,7 @@ from typing import Any
 from .atomic import ensure_private_dir, exclusive_lock, write_text_atomic
 from .crypto import utc_now
 from .errors import CockpitError
+from .i18n import tr
 from .modal_cli import ModalCli
 from .store import Store, validate_name
 
@@ -29,9 +30,9 @@ class VolumeTransfer:
     @staticmethod
     def _validate_remote_volume_path(path: str) -> None:
         if not path or path.startswith("/") or "\x00" in path:
-            raise CockpitError(f"небезопасный путь в Modal volume: {path!r}")
+            raise CockpitError(tr("unsafe path in Modal volume: {path!r}", path=path))
         if any(part in ("", ".", "..") for part in path.split("/")):
-            raise CockpitError(f"небезопасный или неканонический путь в Modal volume: {path!r}")
+            raise CockpitError(tr("unsafe or non-canonical path in Modal volume: {path!r}", path=path))
 
     @staticmethod
     def _filesystem_collision_flags(root: Path) -> tuple[bool, bool]:
@@ -73,14 +74,24 @@ class VolumeTransfer:
                 entry_type = row["type"]
                 if entry_type not in ("file", "dir"):
                     raise CockpitError(
-                        f"volume {volume!r} содержит unsupported entry {path!r} типа {entry_type!r}; "
-                        "переносятся только regular files и directories"
+                        tr(
+                            "volume {volume!r} has an unsupported entry {path!r} of type {entry_type!r}; "
+                            "only regular files and directories are transferred",
+                            volume=volume,
+                            path=path,
+                            entry_type=entry_type,
+                        )
                     )
                 key = collision_key(path)
                 if key in collision_seen:
                     raise CockpitError(
-                        f"volume {volume!r} содержит имена {collision_seen[key]!r} и {path!r}, "
-                        "которые конфликтуют на локальной файловой системе"
+                        tr(
+                            "volume {volume!r} has names {first!r} and {path!r} that collide on the local "
+                            "filesystem",
+                            volume=volume,
+                            first=collision_seen[key],
+                            path=path,
+                        )
                     )
                 collision_seen[key] = path
                 size = row.get("size")
@@ -118,14 +129,29 @@ class VolumeTransfer:
         if missing or unexpected:
             details = []
             if missing:
-                details.append("не скачаны: " + VolumeTransfer._quote_names(missing))
+                details.append(tr("not downloaded: {names}", names=VolumeTransfer._quote_names(missing)))
             if unexpected:
-                details.append("лишние локальные файлы: " + VolumeTransfer._quote_names(unexpected))
-            raise CockpitError(f"download volume {volume!r} incomplete или несогласован: " + "; ".join(details))
+                details.append(
+                    tr(
+                        "unexpected local files: {names}",
+                        names=VolumeTransfer._quote_names(unexpected),
+                    )
+                )
+            raise CockpitError(
+                tr(
+                    "download of volume {volume!r} is incomplete or inconsistent: {details}",
+                    volume=volume,
+                    details="; ".join(details),
+                )
+            )
         mismatched = sorted(path for path, size in remote_files.items() if local_files[path] != size)
         if mismatched:
             raise CockpitError(
-                f"download volume {volume!r} incomplete: размеры не совпадают у " + VolumeTransfer._quote_names(mismatched)
+                tr(
+                    "download of volume {volume!r} is incomplete: sizes differ for {names}",
+                    volume=volume,
+                    names=VolumeTransfer._quote_names(mismatched),
+                )
             )
 
     def _write_transfer_journal(self, staging_parent: Path, *, volume: str, phase: str) -> Path:
@@ -145,11 +171,14 @@ class VolumeTransfer:
 
     @staticmethod
     def validate_destination_volume_name(volume: str) -> str:
-        volume = validate_name(volume, label="имя destination Modal volume")
+        volume = validate_name(volume, label=tr("destination Modal volume name"))
         if len(volume) > 64 or re.fullmatch(r"[A-Za-z0-9_.-]+", volume) is None or re.fullmatch(r"ap-[A-Za-z0-9]{22}", volume):
             raise CockpitError(
-                f"некорректное имя destination Modal volume {volume!r}: используйте до 64 символов "
-                "латиницы/цифр и '-_.'; имена формата App ID запрещены"
+                tr(
+                    "invalid destination Modal volume name {volume!r}: use up to 64 Latin letters, digits "
+                    "and '-_.'; App ID style names are not allowed",
+                    volume=volume,
+                )
             )
         return volume
 
@@ -166,7 +195,13 @@ class VolumeTransfer:
     ) -> list[str]:
         source_names = self.modal.list_volume_names(source_alias, environment=source_environment)
         if volume not in source_names:
-            raise CockpitError(f"volume {volume!r} не найден в аккаунте {source_alias!r}")
+            raise CockpitError(
+                tr(
+                    "volume {volume!r} not found in account {source_alias!r}",
+                    volume=volume,
+                    source_alias=source_alias,
+                )
+            )
         destination_names = self.modal.list_volume_names(destination_alias, environment=destination_environment)
         if destination_volume in destination_names and not force:
             entries = self.modal.list_volume_entries(
@@ -176,8 +211,11 @@ class VolumeTransfer:
             )
             if entries:
                 raise CockpitError(
-                    f"целевой volume {destination_volume!r} уже содержит данные; "
-                    "используйте --force для merge/overwrite или выберите --dest-volume"
+                    tr(
+                        "destination volume {destination_volume!r} already has data; use --force to "
+                        "merge/overwrite or choose --dest-volume",
+                        destination_volume=destination_volume,
+                    )
                 )
         return destination_names
 
@@ -203,7 +241,11 @@ class VolumeTransfer:
                     special_entries += 1
         if special_entries:
             raise CockpitError(
-                f"staging содержит {special_entries} symlink/special entries; transfer остановлен до upload"
+                tr(
+                    "staging has {special_entries} symlinks or special entries; transfer stopped before "
+                    "upload",
+                    special_entries=special_entries,
+                )
             )
         byte_count = sum(path.stat().st_size for path in files)
         return files, byte_count, directories
@@ -270,15 +312,17 @@ class VolumeTransfer:
         special file types and timestamps are not preserved by the Modal CLI path.
         """
 
-        source_alias = validate_name(source_alias, label="исходный аккаунт")
-        destination_alias = validate_name(destination_alias, label="целевой аккаунт")
-        volume = validate_name(volume, label="исходный volume")
-        destination_volume = volume if destination_volume is None else validate_name(destination_volume, label="целевой volume")
+        source_alias = validate_name(source_alias, label=tr("source account"))
+        destination_alias = validate_name(destination_alias, label=tr("destination account"))
+        volume = validate_name(volume, label=tr("source volume"))
+        destination_volume = volume if destination_volume is None else validate_name(destination_volume, label=tr(
+            "destination volume",
+        ))
         self.validate_destination_volume_name(destination_volume)
         if source_alias == destination_alias:
-            raise CockpitError("transfer предназначен для копирования между разными аккаунтами")
+            raise CockpitError(tr("transfer copies between different accounts only"))
         if volume.startswith("-") or destination_volume.startswith("-"):
-            raise CockpitError("имена volumes не должны начинаться с '-'")
+            raise CockpitError(tr("volume names must not start with '-'"))
 
         destination_names = self.preflight_volume_transfer(
             source_alias,
@@ -299,9 +343,15 @@ class VolumeTransfer:
             try:
                 parent.mkdir(parents=True, exist_ok=True)
             except OSError as exc:
-                raise CockpitError(f"не удалось подготовить staging directory {parent}: {exc}") from exc
+                raise CockpitError(
+                    tr(
+                        "failed to prepare staging directory {parent}: {exc}",
+                        parent=parent,
+                        exc=exc,
+                    )
+                ) from exc
             if not parent.is_dir():
-                raise CockpitError(f"staging parent не является директорией: {parent}")
+                raise CockpitError(tr("staging parent is not a directory: {parent}", parent=parent))
 
         transfer_journal = self._write_transfer_journal(parent, volume=volume, phase="transfer")
         try:
@@ -376,8 +426,12 @@ class VolumeTransfer:
                     mismatches.extend(sorted(set(verify_manifest) - set(source_manifest)))
                 if mismatches:
                     raise CockpitError(
-                        f"verification failed для {len(mismatches)} файлов ({self._quote_names(mismatches)}); "
-                        "destination не откатывался автоматически"
+                        tr(
+                            "verification failed for {count} files ({names}); the destination was not "
+                            "rolled back",
+                            count=len(mismatches),
+                            names=self._quote_names(mismatches),
+                        )
                     )
                 verified = True
             elif verify:
@@ -390,7 +444,11 @@ class VolumeTransfer:
                 unexpected = sorted(path for path, (kind, _size) in destination_inventory.items() if kind == "file")
                 if unexpected and not force:
                     raise CockpitError(
-                        f"verification failed: source пуст, но destination содержит файлы: {self._quote_names(unexpected)}"
+                        tr(
+                            "verification failed: the source is empty but the destination has files: "
+                            "{names}",
+                            names=self._quote_names(unexpected),
+                        )
                     )
                 verified = True
 
@@ -451,13 +509,19 @@ class VolumeTransfer:
         else:
             names = []
             for volume in volumes:
-                volume = validate_name(volume, label="имя Modal volume")
+                volume = validate_name(volume, label=tr("Modal volume name"))
                 if volume not in names:
                     names.append(volume)
         for volume in names:
             self.validate_destination_volume_name(volume)
             if volume.startswith("-"):
-                raise CockpitError(f"имя volume {volume!r} начинается с '-'; такой volume нельзя безопасно передать Modal CLI")
+                raise CockpitError(
+                    tr(
+                        "volume name {volume!r} starts with '-'; such a volume cannot be passed to Modal CLI "
+                        "safely",
+                        volume=volume,
+                    )
+                )
         for volume in names:
             self.preflight_volume_transfer(
                 source_alias,
@@ -486,7 +550,14 @@ class VolumeTransfer:
             except CockpitError as exc:
                 completed = ", ".join(item["source_volume"] for item in results) or "(none)"
                 raise CockpitError(
-                    f"перенос volume {volume!r} завершился ошибкой после {len(results)}/{len(names)} "
-                    f"успешных volumes [{completed}]: {exc}"
+                    tr(
+                        "transfer of volume {volume!r} failed after {done}/{total} successful volumes "
+                        "[{completed}]: {exc}",
+                        volume=volume,
+                        done=len(results),
+                        total=len(names),
+                        completed=completed,
+                        exc=exc,
+                    )
                 ) from exc
         return results

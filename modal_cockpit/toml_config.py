@@ -11,6 +11,7 @@ from tomlkit.container import OutOfOrderTableProxy
 from tomlkit.items import AbstractTable
 
 from .errors import ConfigError
+from .i18n import tr
 
 
 @dataclass
@@ -26,8 +27,12 @@ def _validate_top_level(data: dict[str, Any], path: Path) -> dict[str, dict[str,
     bad = [key for key, value in data.items() if not isinstance(value, dict)]
     if bad:
         raise ConfigError(
-            f"{path}: Modal config должен состоять только из TOML-секций профилей; "
-            f"верхнеуровневые значения без секции: {', '.join(bad)}"
+            tr(
+                "{path}: Modal config must consist of TOML profile sections only; top-level values outside "
+                "a section: {keys}",
+                path=path,
+                keys=", ".join(bad),
+            )
         )
     return copy.deepcopy(data)  # type: ignore[return-value]
 
@@ -44,20 +49,32 @@ def load_modal_config(path: Path) -> LoadedModalConfig:
     try:
         raw = path.read_bytes()
     except OSError as exc:
-        raise ConfigError(f"не удалось прочитать Modal config {path}: {exc}") from exc
+        raise ConfigError(tr("failed to read Modal config {path}: {exc}", path=path, exc=exc)) from exc
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise ConfigError(f"{path}: файл не является UTF-8 TOML") from exc
+        raise ConfigError(tr("{path}: the file is not UTF-8 TOML", path=path)) from exc
     try:
         parsed = tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
-        raise ConfigError(f"{path}: повреждён TOML, запись отменена: {exc}") from exc
+        raise ConfigError(
+            tr(
+                "{path}: the TOML is damaged, nothing was written: {exc}",
+                path=path,
+                exc=exc,
+            )
+        ) from exc
     data = _validate_top_level(parsed, path)
     try:
         doc = tomlkit.parse(text)
     except Exception as exc:
-        raise ConfigError(f"{path}: tomlkit не смог разобрать файл, запись отменена: {exc}") from exc
+        raise ConfigError(
+            tr(
+                "{path}: tomlkit could not parse the file, nothing was written: {exc}",
+                path=path,
+                exc=exc,
+            )
+        ) from exc
     return LoadedModalConfig(path=path, exists=True, text=text, data=data, doc=doc)
 
 
@@ -69,9 +86,11 @@ def detect_active_profile(data: dict[str, dict[str, Any]]) -> str | None:
     actives = active_profiles(data)
     if len(actives) > 1:
         raise ConfigError(
-            "в Modal config активно больше одного профиля: "
-            + ", ".join(actives)
-            + "; сначала исправьте файл или выполните switch"
+            tr(
+                "more than one profile is active in Modal config: {profiles}; fix the file or run switch "
+                "first",
+                profiles=", ".join(actives),
+            )
         )
     if actives:
         return actives[0]
@@ -84,9 +103,11 @@ def ensure_no_multiple_active(data: dict[str, dict[str, Any]]) -> None:
     actives = active_profiles(data)
     if len(actives) > 1:
         raise ConfigError(
-            "в Modal config активно больше одного профиля: "
-            + ", ".join(actives)
-            + "; запись в таком состоянии небезопасна"
+            tr(
+                "more than one profile is active in Modal config: {profiles}; writing in this state is "
+                "unsafe",
+                profiles=", ".join(actives),
+            )
         )
 
 
@@ -120,11 +141,14 @@ def upsert_profile_section(
     existing = doc[profile]
     if isinstance(existing, OutOfOrderTableProxy):
         raise ConfigError(
-            f"профиль {profile!r} задан dotted keys или разнесёнными таблицами; modal-cockpit не может безопасно "
-            f"переписать такую секцию — оформите её одной обычной секцией [{profile}]"
+            tr(
+                "profile {profile!r} is written with dotted keys or split tables; modal-cockpit cannot "
+                "rewrite such a section safely, put it in one regular [{profile}] section",
+                profile=profile,
+            )
         )
     if not isinstance(existing, AbstractTable):
-        raise ConfigError(f"профиль {profile!r} в TOML не является таблицей")
+        raise ConfigError(tr("profile {profile!r} is not a table in the TOML", profile=profile))
     if replace:
         for key in list(existing.keys()):
             del existing[key]
@@ -135,16 +159,21 @@ def upsert_profile_section(
 def set_only_active_profile(doc: tomlkit.TOMLDocument, profile: str) -> None:
     table_types = (AbstractTable, OutOfOrderTableProxy)
     if profile not in doc:
-        raise ConfigError(f"профиль {profile!r} отсутствует в Modal config")
+        raise ConfigError(tr("profile {profile!r} is missing from Modal config", profile=profile))
     if not isinstance(doc[profile], table_types):
-        raise ConfigError(f"профиль {profile!r} в TOML не является таблицей")
+        raise ConfigError(tr("profile {profile!r} is not a table in the TOML", profile=profile))
     try:
         for item in doc.values():
             if isinstance(item, table_types) and "active" in item:
                 del item["active"]
         doc[profile]["active"] = True  # type: ignore[index]
     except Exception as exc:
-        raise ConfigError(f"не удалось безопасно изменить active-флаг в Modal config: {exc}") from exc
+        raise ConfigError(
+            tr(
+                "failed to change the active flag in Modal config safely: {exc}",
+                exc=exc,
+            )
+        ) from exc
 
 
 def remove_profile_section(doc: tomlkit.TOMLDocument, profile: str) -> bool:
@@ -162,14 +191,24 @@ def validate_rendered_config(text: str, *, expected_active: str | None = None, a
     try:
         parsed = tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
-        raise ConfigError(f"внутренняя ошибка: сгенерирован повреждённый TOML: {exc}") from exc
+        raise ConfigError(tr("internal error: generated damaged TOML: {exc}", exc=exc)) from exc
     data = _validate_top_level(parsed, Path("<memory>"))
     actives = active_profiles(data)
     if len(actives) > 1 and not allow_multiple_active:
-        raise ConfigError("внутренняя ошибка: сгенерировано несколько активных профилей")
+        raise ConfigError(tr("internal error: generated several active profiles"))
     if expected_active is not None:
         if expected_active not in data:
-            raise ConfigError(f"внутренняя ошибка: профиль {expected_active!r} потерян при генерации TOML")
+            raise ConfigError(
+                tr(
+                    "internal error: profile {expected_active!r} was lost while generating TOML",
+                    expected_active=expected_active,
+                )
+            )
         if actives != [expected_active]:
-            raise ConfigError(f"внутренняя ошибка: профиль {expected_active!r} не стал единственным активным")
+            raise ConfigError(
+                tr(
+                    "internal error: profile {expected_active!r} did not become the only active one",
+                    expected_active=expected_active,
+                )
+            )
     return data

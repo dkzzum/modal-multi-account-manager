@@ -16,6 +16,7 @@ import tomlkit
 from .atomic import ensure_private_dir, write_text_atomic
 from .doctor import run_doctor
 from .errors import CockpitError, ConfigError, ExternalCommandError, StoreError
+from .i18n import tr
 from .isolation import CREDENTIAL_ENV_VARS, isolated_environment
 from .modal_cli import ModalCli
 from .signals import wait_forwarding_signals
@@ -76,7 +77,11 @@ class ModalCockpit:
         current = self._load_config()
         if current.exists != original.exists or current.text != original.text:
             raise ConfigError(
-                f"{self.config_path} изменился во время операции; запись отменена, encrypted backup сохранён"
+                tr(
+                    "{config_path} changed during the operation; nothing was written, the encrypted backup "
+                    "is kept",
+                    config_path=self.config_path,
+                )
             )
         self._write_config(text)
 
@@ -218,16 +223,26 @@ class ModalCockpit:
             if profile is None:
                 profile = os.environ.get("MODAL_PROFILE") or detect_active_profile(cfg.data)
                 if profile is None:
-                    raise ConfigError("в Modal config нет активного профиля; укажите --profile явно")
-            profile = validate_name(profile, label="имя Modal profile")
+                    raise ConfigError(tr("Modal config has no active profile; pass --profile explicitly"))
+            profile = validate_name(profile, label=tr("Modal profile name"))
             if profile not in cfg.data:
-                raise ConfigError(f"профиль {profile!r} отсутствует в {self.config_path}")
-            alias = validate_name(alias or profile, label="имя аккаунта")
+                raise ConfigError(
+                    tr(
+                        "profile {profile!r} is missing from {config_path}",
+                        profile=profile,
+                        config_path=self.config_path,
+                    )
+                )
+            alias = validate_name(alias or profile, label=tr("account name"))
             existing = self.store.load_index()["accounts"].get(alias)
             if existing and existing.get("modal_profile") != profile and not force:
                 raise StoreError(
-                    f"аккаунт {alias!r} уже привязан к профилю {existing.get('modal_profile')!r}; "
-                    "используйте --force для перепривязки"
+                    tr(
+                        "account {alias!r} is already bound to profile {bound_profile!r}; use --force to "
+                        "rebind",
+                        alias=alias,
+                        bound_profile=existing.get("modal_profile"),
+                    )
                 )
             return self.store.save_account(alias, profile, section_without_active(cfg.data[profile]))
 
@@ -236,15 +251,15 @@ class ModalCockpit:
         token_present = any(key in section for key in TOKEN_CONFIG_KEYS)
         oauth_present = any(key in section for key in OAUTH_CONFIG_KEYS)
         if token_present and oauth_present:
-            raise StoreError("Modal не допускает одновременную token и OAuth авторизацию в одном профиле")
+            raise StoreError(tr("Modal does not allow token and OAuth credentials in the same profile"))
         if token_present and not all(isinstance(section.get(key), str) and section.get(key) for key in TOKEN_CONFIG_KEYS):
-            raise StoreError("token_id и token_secret должны быть непустыми и заданы вместе")
+            raise StoreError(tr("token_id and token_secret must both be set and non-empty"))
         if oauth_present:
             required = ("oauth_refresh_token", "oauth_client_id")
             if not all(isinstance(section.get(key), str) and section.get(key) for key in required):
-                raise StoreError("OAuth profile должен содержать oauth_refresh_token и oauth_client_id")
+                raise StoreError(tr("an OAuth profile must contain oauth_refresh_token and oauth_client_id"))
             if not (section.get("oauth_client_secret") or section.get("oauth_jwt_key")):
-                raise StoreError("OAuth profile должен содержать oauth_client_secret или oauth_jwt_key")
+                raise StoreError(tr("an OAuth profile must contain oauth_client_secret or oauth_jwt_key"))
 
     def _merge_authenticated_section(
         self,
@@ -267,16 +282,20 @@ class ModalCockpit:
         activate: bool = False,
         reason: str,
     ) -> dict[str, Any]:
-        alias = validate_name(alias, label="имя аккаунта")
-        profile = validate_name(profile or alias, label="имя Modal profile")
+        alias = validate_name(alias, label=tr("account name"))
+        profile = validate_name(profile or alias, label=tr("Modal profile name"))
         if not isinstance(section, dict) or not section:
-            raise StoreError("импортируемая секция профиля пуста или повреждена")
+            raise StoreError(tr("the imported profile section is empty or damaged"))
         self._validate_auth_section(section)
         with self.store.lock():
             existing_meta = self.store.load_index()["accounts"].get(alias)
             if existing_meta and existing_meta.get("modal_profile") != profile:
                 raise StoreError(
-                    f"аккаунт {alias!r} уже привязан к профилю {existing_meta.get('modal_profile')!r}"
+                    tr(
+                        "account {alias!r} is already bound to profile {bound_profile!r}",
+                        alias=alias,
+                        bound_profile=existing_meta.get("modal_profile"),
+                    )
                 )
             self.store._validate_unique_profile(alias, profile)
             self.store.cipher.validate_or_create_key()
@@ -315,7 +334,7 @@ class ModalCockpit:
         activate: bool = False,
     ) -> dict[str, Any]:
         if not token_id or not token_secret:
-            raise StoreError("token_id и token_secret не должны быть пустыми")
+            raise StoreError(tr("token_id and token_secret must not be empty"))
         return self.import_profile_section(
             alias,
             profile=profile,
@@ -325,7 +344,7 @@ class ModalCockpit:
         )
 
     def switch(self, alias: str, *, force_snapshot: bool = False) -> SwitchResult:
-        alias = validate_name(alias, label="имя аккаунта")
+        alias = validate_name(alias, label=tr("account name"))
         with self.store.lock():
             account = self.store.load_account(alias)
             modal_profile = account["modal_profile"]
@@ -377,7 +396,7 @@ class ModalCockpit:
     def ensure_profile_present(self, alias: str) -> bool:
         """Ensure the managed profile exists in Modal config without changing active profile."""
 
-        alias = validate_name(alias, label="имя аккаунта")
+        alias = validate_name(alias, label=tr("account name"))
         with self.store.lock():
             account = self.store.load_account(alias)
             modal_profile = account["modal_profile"]
@@ -408,7 +427,12 @@ class ModalCockpit:
         with self.store.lock():
             cfg = self._load_config()
             if not cfg.exists:
-                raise ConfigError(f"Modal config {self.config_path} не существует")
+                raise ConfigError(
+                    tr(
+                        "Modal config {config_path} does not exist",
+                        config_path=self.config_path,
+                    )
+                )
             backup_id = self._backup_if_exists(cfg, reason)
             assert backup_id is not None
             return backup_id
@@ -416,7 +440,12 @@ class ModalCockpit:
     def restore_backup(self, backup_id: str) -> str | None:
         payload = self.store.read_backup(backup_id)
         if Path(payload["source_path"]).resolve() != self.config_path:
-            raise ConfigError(f"backup создан для другого Modal config: {payload['source_path']}")
+            raise ConfigError(
+                tr(
+                    "the backup was created for a different Modal config: {source_path}",
+                    source_path=payload["source_path"],
+                )
+            )
         text = payload["text"]
         restored = validate_rendered_config(text, allow_multiple_active=True)
         with self.store.lock():
@@ -457,14 +486,14 @@ class ModalCockpit:
             return pre_restore_backup
 
     def remove_account(self, alias: str, *, delete_profile: bool = False) -> dict[str, Any]:
-        alias = validate_name(alias, label="имя аккаунта")
+        alias = validate_name(alias, label=tr("account name"))
         with self.store.lock():
             metadata = self.store.load_index()["accounts"].get(alias)
             if metadata is None:
-                raise StoreError(f"аккаунт {alias!r} не найден в modal-cockpit")
+                raise StoreError(tr("account {alias!r} not found in modal-cockpit", alias=alias))
             modal_profile = metadata.get("modal_profile")
             if not isinstance(modal_profile, str):
-                raise StoreError(f"metadata аккаунта {alias!r} повреждена")
+                raise StoreError(tr("metadata of account {alias!r} is damaged", alias=alias))
             try:
                 payload_profile = self.store.load_account(alias).get("modal_profile")
             except CockpitError:
@@ -473,8 +502,11 @@ class ModalCockpit:
             else:
                 if payload_profile != modal_profile:
                     raise StoreError(
-                        f"metadata и encrypted snapshot аккаунта {alias!r} не совпадают; "
-                        "операция удаления остановлена"
+                        tr(
+                            "metadata and encrypted snapshot of account {alias!r} do not match; removal "
+                            "stopped",
+                            alias=alias,
+                        )
                     )
             backup_id: str | None = None
             removed_profile = False
@@ -484,8 +516,11 @@ class ModalCockpit:
                 active = detect_active_profile(cfg.data)
                 if active == modal_profile:
                     raise ConfigError(
-                        f"нельзя удалить активный Modal profile {modal_profile!r}; "
-                        "сначала переключитесь на другой аккаунт"
+                        tr(
+                            "cannot remove the active Modal profile {modal_profile!r}; switch to another "
+                            "account first",
+                            modal_profile=modal_profile,
+                        )
                     )
                 backup_id = self._backup_if_exists(cfg, f"before-remove-profile-{alias}")
                 removed_profile = remove_profile_section(cfg.doc, modal_profile)
@@ -576,17 +611,17 @@ class ModalCockpit:
 
     def exec(self, alias: str, command: Sequence[str], *, keep_credential_env: bool = False) -> int:
         if not command:
-            raise CockpitError("exec требует команду после имени аккаунта")
+            raise CockpitError(tr("exec requires a command after the account name"))
         self.ensure_profile_present(alias)
         env = self.build_exec_environment(alias, keep_credential_env=keep_credential_env)
         try:
             process = subprocess.Popen(list(command), env=env)
         except FileNotFoundError as exc:
-            raise ExternalCommandError(f"команда не найдена: {command[0]!r}", exit_code=127) from exc
+            raise ExternalCommandError(tr("command not found: {command!r}", command=command[0]), exit_code=127) from exc
         except PermissionError as exc:
-            raise ExternalCommandError(f"команда не исполняемая: {command[0]!r}", exit_code=126) from exc
+            raise ExternalCommandError(tr("command is not executable: {command!r}", command=command[0]), exit_code=126) from exc
         except OSError as exc:
-            raise ExternalCommandError(f"не удалось запустить команду {command[0]!r}: {exc}", exit_code=126) from exc
+            raise ExternalCommandError(tr("failed to run command {command!r}: {exc}", command=command[0], exc=exc), exit_code=126) from exc
         returncode = wait_forwarding_signals(process)
         return 128 + abs(returncode) if returncode < 0 else returncode
 
@@ -599,17 +634,29 @@ class ModalCockpit:
         activate: bool = False,
         expires_in: str | None = None,
     ) -> dict[str, Any]:
-        alias = validate_name(alias, label="имя аккаунта")
-        profile = validate_name(profile or alias, label="имя Modal profile")
+        alias = validate_name(alias, label=tr("account name"))
+        profile = validate_name(profile or alias, label=tr("Modal profile name"))
         existing = self.store.load_index()["accounts"].get(alias)
         if existing and existing.get("modal_profile") != profile:
-            raise StoreError(f"аккаунт {alias!r} уже привязан к профилю {existing.get('modal_profile')!r}")
+            raise StoreError(
+                tr(
+                    "account {alias!r} is already bound to profile {bound_profile!r}",
+                    alias=alias,
+                    bound_profile=existing.get("modal_profile"),
+                )
+            )
         other = self.store.find_alias_by_profile(profile)
         if other and other != alias:
-            raise StoreError(f"Modal profile {profile!r} уже привязан к аккаунту {other!r}")
+            raise StoreError(
+                tr(
+                    "Modal profile {profile!r} is already bound to account {other!r}",
+                    profile=profile,
+                    other=other,
+                )
+            )
         modal = ModalCli.executable()
         if modal is None:
-            raise ExternalCommandError("Modal CLI не найден в PATH; установите modal или используйте add")
+            raise ExternalCommandError(tr("Modal CLI not found in PATH; install modal or use add"))
 
         self.store.ensure_layout()
         tmp_parent = self.store.root / "tmp"
@@ -641,16 +688,35 @@ class ModalCockpit:
             try:
                 returncode = self.modal.token_new(modal, env, alias, expires_in=expires_in)
             except OSError as exc:
-                raise ExternalCommandError(f"не удалось запустить Modal CLI {modal!r}: {exc}") from exc
+                raise ExternalCommandError(
+                    tr(
+                        "failed to run Modal CLI {modal!r}: {exc}",
+                        modal=modal,
+                        exc=exc,
+                    )
+                ) from exc
             if returncode != 0:
-                raise ExternalCommandError(f"modal token new завершился с кодом {returncode}; аккаунт не captured")
+                raise ExternalCommandError(
+                    tr(
+                        "modal token new exited with code {returncode}; the account was not captured",
+                        returncode=returncode,
+                    )
+                )
 
             login_cfg = load_modal_config(temp_config)
             if profile not in login_cfg.data:
-                raise ExternalCommandError("modal token new завершился успешно, но не записал ожидаемый профиль")
+                raise ExternalCommandError(
+                    tr(
+                        "modal token new succeeded but did not write the expected profile",
+                    )
+                )
             login_section = login_cfg.data[profile]
             if not any(login_section.get(key) for key in AUTH_CONFIG_KEYS):
-                raise ExternalCommandError("modal token new завершился успешно, но не записал credentials в профиль")
+                raise ExternalCommandError(
+                    tr(
+                        "modal token new succeeded but did not write credentials to the profile",
+                    )
+                )
             return self.import_profile_section(
                 alias,
                 profile=profile,

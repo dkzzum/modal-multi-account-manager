@@ -15,6 +15,7 @@ from typing import Any
 from . import __version__
 from .core import ModalCockpit
 from .errors import CockpitError, ExternalCommandError
+from .i18n import LANGUAGE_ENV, LANGUAGES, resolve_language, set_language, tr
 from .isolation import CREDENTIAL_ENV_VARS, ISOLATION_ENV_VARS
 from .modal_cli import ModalCli
 from .paths import coerce_path, default_modal_config_path, default_store_home
@@ -38,32 +39,40 @@ def read_secret(value: str | None, prompt: str) -> str:
     try:
         return getpass.getpass(prompt)
     except (EOFError, OSError) as exc:
-        raise CockpitError(f"не удалось интерактивно прочитать секрет; используйте '-' для stdin: {exc}") from exc
+        raise CockpitError(tr("failed to read the secret interactively; use '-' for stdin: {exc}", exc=exc)) from exc
 
 
 def confirm_or_fail(action: str, yes: bool, subject: str) -> None:
     if yes:
         return
     if not sys.stdin.isatty():
-        raise CockpitError(f"{action} требует подтверждения; повторите с --yes")
-    print(f"{action}: {subject}. Введите 'yes' для подтверждения: ", end="", file=sys.stderr, flush=True)
+        raise CockpitError(tr("{action} requires confirmation; repeat with --yes", action=action))
+    prompt = tr("{action}: {subject}. Type 'yes' to confirm: ", action=action, subject=subject)
+    print(prompt, end="", file=sys.stderr, flush=True)
     answer = sys.stdin.readline()
     if answer.rstrip("\r\n") != "yes":
-        raise CockpitError("операция отменена")
+        raise CockpitError(tr("operation cancelled"))
 
 
 def cmd_init(args: argparse.Namespace) -> int:
     cockpit = build_cockpit(args)
     cockpit.store.ensure_layout()
-    print(f"store: {cockpit.store.root}")
-    print(f"modal config: {cockpit.config_path}")
+    print(tr("store: {path}", path=cockpit.store.root))
+    print(tr("modal config: {path}", path=cockpit.config_path))
     return 0
 
 
 def cmd_capture(args: argparse.Namespace) -> int:
     cockpit = build_cockpit(args)
     meta = cockpit.capture(args.alias, profile=args.profile, force=args.force)
-    print(f"captured: {args.alias or meta['modal_profile']} (profile: {meta['modal_profile']}, auth: {meta['auth_type']})")
+    print(
+        tr(
+            "captured: {alias} (profile: {profile}, auth: {auth})",
+            alias=args.alias or meta["modal_profile"],
+            profile=meta["modal_profile"],
+            auth=meta["auth_type"],
+        )
+    )
     return 0
 
 
@@ -78,10 +87,10 @@ def cmd_add(args: argparse.Namespace) -> int:
         token_secret=token_secret,
         activate=args.activate,
     )
-    state = "active" if meta.get("active") else "inactive"
-    print(f"added: {args.alias} (profile: {meta['modal_profile']}, {state})")
+    state = tr("active") if meta.get("active") else tr("inactive")
+    print(tr("added: {alias} (profile: {profile}, {state})", alias=args.alias, profile=meta["modal_profile"], state=state))
     if meta.get("backup_id"):
-        print(f"backup: {meta['backup_id']}")
+        print(tr("backup: {backup_id}", backup_id=meta["backup_id"]))
     return 0
 
 
@@ -93,16 +102,16 @@ def cmd_login(args: argparse.Namespace) -> int:
         activate=args.activate,
         expires_in=args.expires_in,
     )
-    print(f"login captured: {args.alias} (profile: {meta['modal_profile']})")
+    print(tr("login captured: {alias} (profile: {profile})", alias=args.alias, profile=meta["modal_profile"]))
     if args.activate:
-        print(f"active profile: {meta['modal_profile']}")
+        print(tr("active profile: {profile}", profile=meta["modal_profile"]))
     return 0
 
 
 def verify_after_switch(cockpit: ModalCockpit, alias: str) -> int:
     modal = ModalCli.executable()
     if not modal:
-        print("verify: Modal CLI не найден, проверка пропущена", file=sys.stderr)
+        print(tr("verify: Modal CLI not found, check skipped"), file=sys.stderr)
         return 1
     env = cockpit.build_exec_environment(alias)
     try:
@@ -115,12 +124,12 @@ def verify_after_switch(cockpit: ModalCockpit, alias: str) -> int:
             check=False,
         )
     except subprocess.TimeoutExpired:
-        print("verify: modal token info не ответил за 20 секунд", file=sys.stderr)
+        print(tr("verify: modal token info did not answer within 20 seconds"), file=sys.stderr)
         return 1
     if completed.returncode == 0:
-        print("verify: modal token info OK")
+        print(tr("verify: modal token info OK"))
         return 0
-    print(f"verify: modal token info завершился с кодом {completed.returncode}", file=sys.stderr)
+    print(tr("verify: modal token info exited with code {returncode}", returncode=completed.returncode), file=sys.stderr)
     return completed.returncode or 1
 
 
@@ -128,16 +137,19 @@ def cmd_switch(args: argparse.Namespace) -> int:
     cockpit = build_cockpit(args)
     result = cockpit.switch(args.alias, force_snapshot=args.force_snapshot)
     if result.changed:
-        print(f"active profile: {result.modal_profile} (account: {result.alias})")
+        print(tr("active profile: {profile} (account: {alias})", profile=result.modal_profile, alias=result.alias))
     else:
-        print(f"already active: {result.modal_profile} (account: {result.alias})")
+        print(tr("already active: {profile} (account: {alias})", profile=result.modal_profile, alias=result.alias))
     if result.restored_missing_profile:
-        print("profile was missing in Modal config and restored from encrypted snapshot")
+        print(tr("profile was missing in Modal config and restored from encrypted snapshot"))
     if result.backup_id:
-        print(f"backup: {result.backup_id}")
+        print(tr("backup: {backup_id}", backup_id=result.backup_id))
     if os.environ.get("MODAL_PROFILE"):
         print(
-            f"warning: MODAL_PROFILE={os.environ['MODAL_PROFILE']!r} overrides the switched file profile in this shell",
+            tr(
+                "warning: MODAL_PROFILE={profile!r} overrides the switched file profile in this shell",
+                profile=os.environ["MODAL_PROFILE"],
+            ),
             file=sys.stderr,
         )
     if args.verify:
@@ -148,7 +160,7 @@ def cmd_switch(args: argparse.Namespace) -> int:
 def cmd_sync(args: argparse.Namespace) -> int:
     cockpit = build_cockpit(args)
     synced = cockpit.sync()
-    print("synced accounts: " + (", ".join(synced) if synced else "(none)"))
+    print(tr("synced accounts: {accounts}", accounts=", ".join(synced) if synced else tr("(none)")))
     return 0
 
 
@@ -159,13 +171,13 @@ def cmd_list(args: argparse.Namespace) -> int:
         print_json(data)
         return 0
     if data["active_error"]:
-        print(f"active-error: {data['active_error']}")
-    print(f"config: {data['config_path']}")
-    print(f"store:  {data['store_home']}")
+        print(tr("active-error: {error}", error=data["active_error"]))
+    print(tr("config: {path}", path=data["config_path"]))
+    print(tr("store:  {path}", path=data["store_home"]))
     if not data["accounts"]:
-        print("accounts: (none)")
+        print(tr("accounts: (none)"))
         return 0
-    print("accounts:")
+    print(tr("accounts:"))
     for item in data["accounts"]:
         marker = "*" if item["active"] else " "
         missing = " missing-in-config" if not item["present_in_config"] else ""
@@ -190,18 +202,29 @@ def cmd_current(args: argparse.Namespace) -> int:
     if args.json:
         print_json(data)
         return 0
-    if data["active_profile"]:
-        account = f" (account: {data['account_alias']})" if data["account_alias"] else ""
-        print(f"active profile: {data['active_profile']}{account}")
+    if data["active_profile"] and data["account_alias"]:
+        print(
+            tr(
+                "active profile: {profile} (account: {alias})",
+                profile=data["active_profile"],
+                alias=data["account_alias"],
+            )
+        )
+    elif data["active_profile"]:
+        print(tr("active profile: {profile}", profile=data["active_profile"]))
     else:
-        print("active profile: (none)")
+        print(tr("active profile: (none)"))
     if data["env_profile_override"]:
         print(
-            f"note: MODAL_PROFILE={data['env_profile_override']!r} overrides file profile {data['file_active_profile']!r}",
+            tr(
+                "note: MODAL_PROFILE={env_profile!r} overrides file profile {file_profile!r}",
+                env_profile=data["env_profile_override"],
+                file_profile=data["file_active_profile"],
+            ),
             file=sys.stderr,
         )
     if data["env_credentials_override"]:
-        print("warning: MODAL_* credential environment variables override the config", file=sys.stderr)
+        print(tr("warning: MODAL_* credential environment variables override the config"), file=sys.stderr)
     return 0
 
 
@@ -215,7 +238,7 @@ def cmd_exec(args: argparse.Namespace) -> int:
     if command and command[0] == "--":
         command = command[1:]
     if not command:
-        raise CockpitError("usage: modal-cockpit exec ACCOUNT -- COMMAND [ARGS...]")
+        raise CockpitError(tr("usage: modal-cockpit exec ACCOUNT -- COMMAND [ARGS...]"))
     return cockpit.exec(args.alias, command, keep_credential_env=keep_env)
 
 
@@ -252,20 +275,26 @@ def format_byte_count(value: int) -> str:
 def cmd_transfer(args: argparse.Namespace) -> int:
     cockpit = build_cockpit(args)
     if args.all_volumes and args.volume:
-        raise CockpitError("укажите либо конкретный volume, либо --all-volumes")
+        raise CockpitError(tr("pass either one volume or --all-volumes, not both"))
     if not args.all_volumes and not args.volume:
-        raise CockpitError("укажите volume или --all-volumes")
+        raise CockpitError(tr("pass a volume or --all-volumes"))
     if args.all_volumes and args.destination_volume:
-        raise CockpitError("--dest-volume можно использовать только при переносе одного volume")
+        raise CockpitError(tr("--dest-volume can only be used when transferring one volume"))
 
     if args.source_account == args.destination_account:
-        raise CockpitError("source и destination account совпадают; transfer копирует только между разными аккаунтами")
+        raise CockpitError(
+            tr(
+                "source and destination accounts are the same; transfer copies between different accounts "
+                "only"
+            )
+        )
     if args.destination_volume:
         cockpit.validate_destination_volume_name(args.destination_volume)
     target = "all volumes" if args.all_volumes else f"volume {args.volume} -> {args.destination_volume or args.volume}"
-    action = "copy Modal volume data into another account"
     if args.force:
-        action += " and overwrite existing destination files"
+        action = tr("copy Modal volume data into another account and overwrite existing destination files")
+    else:
+        action = tr("copy Modal volume data into another account")
     source_env = args.source_env or "default"
     dest_env = args.dest_env or "default"
     confirm_or_fail(
@@ -313,24 +342,38 @@ def cmd_transfer(args: argparse.Namespace) -> int:
         )
         return 0
     if not results:
-        print("no volumes found in source account")
+        print(tr("no volumes found in source account"))
         return 0
     for item in results:
-        created = ", created destination volume" if item["created_volume"] else ""
-        verified = ", verified" if item.get("verified") else ""
+        created = tr(", created destination volume") if item["created_volume"] else ""
+        verified = tr(", verified") if item.get("verified") else ""
         print(
-            f"transferred: {item['source_volume']} -> {item['destination_volume']} "
-            f"({item['files']} files, {format_byte_count(item['bytes'])}{created}{verified})"
+            tr(
+                "transferred: {source} -> {destination} ({files} files, {size}{created}{verified})",
+                source=item["source_volume"],
+                destination=item["destination_volume"],
+                files=item["files"],
+                size=format_byte_count(item["bytes"]),
+                created=created,
+                verified=verified,
+            )
         )
-    print(f"transfer complete: {len(results)} volumes, {total_files} files, {format_byte_count(total_bytes)}")
-    print("source volumes were not modified or deleted")
+    print(
+        tr(
+            "transfer complete: {volumes} volumes, {files} files, {size}",
+            volumes=len(results),
+            files=total_files,
+            size=format_byte_count(total_bytes),
+        )
+    )
+    print(tr("source volumes were not modified or deleted"))
     return 0
 
 
 def cmd_backup(args: argparse.Namespace) -> int:
     cockpit = build_cockpit(args)
     backup_id = cockpit.backup_now(reason=args.reason)
-    print(f"backup: {backup_id}")
+    print(tr("backup: {backup_id}", backup_id=backup_id))
     return 0
 
 
@@ -338,25 +381,25 @@ def cmd_backups(args: argparse.Namespace) -> int:
     cockpit = build_cockpit(args)
     if args.prune:
         if args.keep is None:
-            raise CockpitError("--prune требует --keep N: сколько самых новых backups оставить")
-        confirm_or_fail("delete old encrypted config backups", args.yes, f"keep newest {args.keep}")
+            raise CockpitError(tr("--prune requires --keep N: how many of the newest backups to keep"))
+        confirm_or_fail(tr("delete old encrypted config backups"), args.yes, tr("keep newest {keep}", keep=args.keep))
         with cockpit.store.lock():
             removed = cockpit.store.prune_backups(args.keep)
         if args.json:
             print_json({"removed": removed, "kept": args.keep})
         else:
-            print(f"removed backups: {len(removed)}")
+            print(tr("removed backups: {count}", count=len(removed)))
         return 0
     if args.keep is not None:
-        raise CockpitError("--keep используется только вместе с --prune")
+        raise CockpitError(tr("--keep is only used together with --prune"))
     backups = cockpit.store.list_backups()
     if args.json:
         print_json(backups)
         return 0
     if not backups:
-        print("backups: (none)")
+        print(tr("backups: (none)"))
         return 0
-    print("backups:")
+    print(tr("backups:"))
     for item in backups:
         if "error" in item:
             print(f"  {item['id']}  ERROR: {item['error']}")
@@ -367,24 +410,24 @@ def cmd_backups(args: argparse.Namespace) -> int:
 
 def cmd_restore(args: argparse.Namespace) -> int:
     cockpit = build_cockpit(args)
-    confirm_or_fail("restore encrypted backup over Modal config", args.yes, args.backup_id)
+    confirm_or_fail(tr("restore encrypted backup over Modal config"), args.yes, args.backup_id)
     pre = cockpit.restore_backup(args.backup_id)
-    print(f"restored: {args.backup_id}")
+    print(tr("restored: {backup_id}", backup_id=args.backup_id))
     if pre:
-        print(f"pre-restore backup: {pre}")
+        print(tr("pre-restore backup: {backup_id}", backup_id=pre))
     return 0
 
 
 def cmd_remove(args: argparse.Namespace) -> int:
     cockpit = build_cockpit(args)
-    action = "remove account snapshot" + (" and Modal profile" if args.delete_profile else "")
+    action = tr("remove account snapshot and Modal profile") if args.delete_profile else tr("remove account snapshot")
     confirm_or_fail(action, args.yes, args.alias)
     result = cockpit.remove_account(args.alias, delete_profile=args.delete_profile)
-    print(f"removed account: {result['alias']} (profile: {result['modal_profile']})")
+    print(tr("removed account: {alias} (profile: {profile})", alias=result["alias"], profile=result["modal_profile"]))
     if result["removed_profile"]:
-        print("profile removed from Modal config")
+        print(tr("profile removed from Modal config"))
     if result.get("backup_id"):
-        print(f"backup: {result['backup_id']}")
+        print(tr("backup: {backup_id}", backup_id=result["backup_id"]))
     return 0
 
 
@@ -408,122 +451,150 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 def make_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="modal-cockpit",
-        description="Cockpit-style multi-account switcher for Modal CLI",
+        description=tr("Cockpit-style multi-account switcher for Modal CLI"),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    parser.add_argument("--home", help="override modal-cockpit store directory (default: ~/.modal-cockpit)")
-    parser.add_argument("--config-path", help="override Modal config path (default: MODAL_CONFIG_PATH or ~/.modal.toml)")
+    parser.add_argument(
+        "--lang",
+        choices=LANGUAGES,
+        help=tr("message language (default: en, or the {env} environment variable)", env=LANGUAGE_ENV),
+    )
+    parser.add_argument("--home", help=tr("override modal-cockpit store directory (default: ~/.modal-cockpit)"))
+    parser.add_argument("--config-path", help=tr("override Modal config path (default: MODAL_CONFIG_PATH or ~/.modal.toml)"))
     sub = parser.add_subparsers(dest="command_name", required=True)
 
-    p = sub.add_parser("init", help="create store directories and show paths")
+    p = sub.add_parser("init", help=tr("create store directories and show paths"))
     p.set_defaults(func=cmd_init)
 
-    p = sub.add_parser("capture", help="capture an existing Modal profile into the encrypted account store")
-    p.add_argument("alias", nargs="?", help="local account alias (default: profile name)")
-    p.add_argument("--profile", help="Modal profile to capture (default: active profile)")
-    p.add_argument("--force", action="store_true", help="rebind an existing alias to another Modal profile")
+    p = sub.add_parser("capture", help=tr("capture an existing Modal profile into the encrypted account store"))
+    p.add_argument("alias", nargs="?", help=tr("local account alias (default: profile name)"))
+    p.add_argument("--profile", help=tr("Modal profile to capture (default: active profile)"))
+    p.add_argument("--force", action="store_true", help=tr("rebind an existing alias to another Modal profile"))
     p.set_defaults(func=cmd_capture)
 
-    p = sub.add_parser("add", help="add token credentials without printing or storing them in plaintext")
+    p = sub.add_parser("add", help=tr("add token credentials without printing or storing them in plaintext"))
     p.add_argument("alias")
-    p.add_argument("--profile", help="Modal profile name (default: alias)")
-    p.add_argument("--token-id", help="token id; use '-' for stdin, omit for hidden prompt")
-    p.add_argument("--token-secret", help="token secret; use '-' for stdin, omit for hidden prompt")
-    p.add_argument("--activate", action="store_true", help="activate the profile after writing")
+    p.add_argument("--profile", help=tr("Modal profile name (default: alias)"))
+    p.add_argument("--token-id", help=tr("token id; use '-' for stdin, omit for hidden prompt"))
+    p.add_argument("--token-secret", help=tr("token secret; use '-' for stdin, omit for hidden prompt"))
+    p.add_argument("--activate", action="store_true", help=tr("activate the profile after writing"))
     p.set_defaults(func=cmd_add)
 
-    p = sub.add_parser("login", help="run modal token new for a named profile, then capture it")
+    p = sub.add_parser("login", help=tr("run modal token new for a named profile, then capture it"))
     p.add_argument("alias")
-    p.add_argument("--profile", help="Modal profile name (default: alias)")
-    p.add_argument("--activate", action="store_true", help="switch to the account after successful login")
-    p.add_argument("--expires-in", help="token lifetime passed to modal token new, e.g. 12h/7d/90d")
+    p.add_argument("--profile", help=tr("Modal profile name (default: alias)"))
+    p.add_argument("--activate", action="store_true", help=tr("switch to the account after successful login"))
+    p.add_argument("--expires-in", help=tr("token lifetime passed to modal token new, e.g. 12h/7d/90d"))
     p.set_defaults(func=cmd_login)
 
     for name in ("switch", "use"):
-        p = sub.add_parser(name, help="switch the active Modal profile in one action")
+        p = sub.add_parser(name, help=tr("switch the active Modal profile in one action"))
         p.add_argument("alias")
-        p.add_argument("--verify", action="store_true", help="run modal token info after switching")
+        p.add_argument("--verify", action="store_true", help=tr("run modal token info after switching"))
         p.add_argument(
             "--force-snapshot",
             action="store_true",
-            help="overwrite the live profile section from the encrypted snapshot before activating it",
+            help=tr("overwrite the live profile section from the encrypted snapshot before activating it"),
         )
         p.set_defaults(func=cmd_switch)
 
-    p = sub.add_parser("sync", help="refresh encrypted snapshots from live managed profiles")
+    p = sub.add_parser("sync", help=tr("refresh encrypted snapshots from live managed profiles"))
     p.set_defaults(func=cmd_sync)
 
-    p = sub.add_parser("list", help="list managed accounts without secrets")
-    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("list", help=tr("list managed accounts without secrets"))
+    p.add_argument("--json", action="store_true", help=tr("machine-readable output"))
     p.set_defaults(func=cmd_list)
 
-    p = sub.add_parser("current", help="show the active Modal profile")
-    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("current", help=tr("show the active Modal profile"))
+    p.add_argument("--json", action="store_true", help=tr("machine-readable output"))
     p.set_defaults(func=cmd_current)
 
-    p = sub.add_parser("exec", help="run a command as an account without globally switching")
+    p = sub.add_parser("exec", help=tr("run a command as an account without globally switching"))
     p.add_argument("alias")
-    p.add_argument("--keep-env", action="store_true", help="keep MODAL_TOKEN_ID/MODAL_TOKEN_SECRET/OAuth env overrides")
+    p.add_argument("--keep-env", action="store_true", help=tr("keep MODAL_TOKEN_ID/MODAL_TOKEN_SECRET/OAuth env overrides"))
     p.add_argument("command", nargs=argparse.REMAINDER)
     p.set_defaults(func=cmd_exec)
 
-    p = sub.add_parser("env", help="print shell commands that select an account in the current shell")
+    p = sub.add_parser("env", help=tr("print shell commands that select an account in the current shell"))
     p.add_argument("alias")
-    p.add_argument("--keep-env", action="store_true", help="do not emit unset commands for credential overrides")
+    p.add_argument("--keep-env", action="store_true", help=tr("do not emit unset commands for credential overrides"))
     p.set_defaults(func=cmd_env)
 
-    p = sub.add_parser("transfer", help="copy Modal volumes between managed accounts through local staging")
-    p.add_argument("source_account", help="managed source account alias")
-    p.add_argument("destination_account", help="managed destination account alias")
-    p.add_argument("volume", nargs="?", help="volume to copy; omit when using --all-volumes")
-    p.add_argument("--all-volumes", action="store_true", help="copy every volume visible in the source account")
-    p.add_argument("--dest-volume", "--destination-volume", dest="destination_volume", help="destination volume name")
-    p.add_argument("--force", action="store_true", help="overwrite existing destination files")
-    p.add_argument("--yes", action="store_true", help="confirm remote writes without an interactive prompt")
-    p.add_argument("--json", action="store_true", help="print machine-readable transfer summary")
-    p.add_argument("--verify", action="store_true", help="re-download destination and compare SHA-256 for copied files")
-    p.add_argument("--staging-dir", help="directory used as the parent for temporary local transfer data")
-    p.add_argument("--source-env", help="Modal environment in the source account")
-    p.add_argument("--dest-env", "--destination-env", dest="dest_env", help="Modal environment in the destination account")
+    p = sub.add_parser("transfer", help=tr("copy Modal volumes between managed accounts through local staging"))
+    p.add_argument("source_account", help=tr("managed source account alias"))
+    p.add_argument("destination_account", help=tr("managed destination account alias"))
+    p.add_argument("volume", nargs="?", help=tr("volume to copy; omit when using --all-volumes"))
+    p.add_argument("--all-volumes", action="store_true", help=tr("copy every volume visible in the source account"))
+    p.add_argument("--dest-volume", "--destination-volume", dest="destination_volume", help=tr("destination volume name"))
+    p.add_argument("--force", action="store_true", help=tr("overwrite existing destination files"))
+    p.add_argument("--yes", action="store_true", help=tr("confirm remote writes without an interactive prompt"))
+    p.add_argument("--json", action="store_true", help=tr("print machine-readable transfer summary"))
+    p.add_argument("--verify", action="store_true", help=tr("re-download destination and compare SHA-256 for copied files"))
+    p.add_argument("--staging-dir", help=tr("directory used as the parent for temporary local transfer data"))
+    p.add_argument("--source-env", help=tr("Modal environment in the source account"))
+    p.add_argument("--dest-env", "--destination-env", dest="dest_env", help=tr("Modal environment in the destination account"))
     p.set_defaults(func=cmd_transfer)
 
-    p = sub.add_parser("backup", help="create an encrypted backup of the whole Modal config")
-    p.add_argument("--reason", default="manual", help="backup reason label")
+    p = sub.add_parser("backup", help=tr("create an encrypted backup of the whole Modal config"))
+    p.add_argument("--reason", default="manual", help=tr("backup reason label"))
     p.set_defaults(func=cmd_backup)
 
-    p = sub.add_parser("backups", help="list or prune encrypted config backups")
-    p.add_argument("--json", action="store_true")
-    p.add_argument("--prune", action="store_true", help="delete the oldest backups (requires --keep)")
-    p.add_argument("--keep", type=int, help="how many newest backups to keep when pruning")
-    p.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+    p = sub.add_parser("backups", help=tr("list or prune encrypted config backups"))
+    p.add_argument("--json", action="store_true", help=tr("machine-readable output"))
+    p.add_argument("--prune", action="store_true", help=tr("delete the oldest backups (requires --keep)"))
+    p.add_argument("--keep", type=int, help=tr("how many newest backups to keep when pruning"))
+    p.add_argument("--yes", action="store_true", help=tr("do not ask for confirmation"))
     p.set_defaults(func=cmd_backups)
 
-    p = sub.add_parser("restore", help="restore an encrypted whole-config backup")
+    p = sub.add_parser("restore", help=tr("restore an encrypted whole-config backup"))
     p.add_argument("backup_id")
-    p.add_argument("--yes", action="store_true", help="confirm overwrite")
+    p.add_argument("--yes", action="store_true", help=tr("confirm overwrite"))
     p.set_defaults(func=cmd_restore)
 
-    p = sub.add_parser("remove", help="remove a managed account snapshot")
+    p = sub.add_parser("remove", help=tr("remove a managed account snapshot"))
     p.add_argument("alias")
-    p.add_argument("--delete-profile", action="store_true", help="also remove the inactive profile from Modal config")
-    p.add_argument("--yes", action="store_true", help="confirm deletion")
+    p.add_argument("--delete-profile", action="store_true", help=tr("also remove the inactive profile from Modal config"))
+    p.add_argument("--yes", action="store_true", help=tr("confirm deletion"))
     p.set_defaults(func=cmd_remove)
 
-    p = sub.add_parser("doctor", help="validate config/store state and permissions")
-    p.add_argument("--fix-permissions", action="store_true", help="chmod Modal config to 0600 if needed")
-    p.add_argument("--strict", action="store_true", help="return non-zero on warnings/errors")
-    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p = sub.add_parser("doctor", help=tr("validate config/store state and permissions"))
+    p.add_argument("--fix-permissions", action="store_true", help=tr("chmod Modal config to 0600 if needed"))
+    p.add_argument("--strict", action="store_true", help=tr("return non-zero on warnings/errors"))
+    p.add_argument("--json", action="store_true", help=tr("machine-readable output"))
     p.set_defaults(func=cmd_doctor)
 
     return parser
 
 
+def _language_option(arguments: Sequence[str]) -> str | None:
+    """Value of the global ``--lang`` option, read before the parser is built so that help is translated too."""
+
+    takes_value = ("--lang", "--home", "--config-path")
+    value: str | None = None
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        if argument == "--" or not argument.startswith("-"):
+            break
+        name, separator, inline = argument.partition("=")
+        if name == "--lang":
+            value = inline if separator else (arguments[index + 1] if index + 1 < len(arguments) else None)
+        index += 1 if separator or name not in takes_value else 2
+    return value if value in LANGUAGES else None
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    try:
+        set_language(resolve_language(_language_option(arguments)))
+    except CockpitError as exc:
+        print(tr("modal-cockpit: error: {message}", message=exc), file=sys.stderr)
+        return 2
     if os.name != "posix":
-        print("modal-cockpit: error: currently supported only on POSIX systems", file=sys.stderr)
+        print(tr("modal-cockpit: error: {message}", message=tr("currently supported only on POSIX systems")), file=sys.stderr)
         return 2
     parser = make_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(arguments)
 
     def terminate(signum: int, _frame: Any) -> None:
         raise SystemExit(128 + signum)
@@ -545,13 +616,13 @@ def _run(args: argparse.Namespace) -> int:
     try:
         return int(args.func(args) or 0)
     except ExternalCommandError as exc:
-        print(f"modal-cockpit: error: {exc}", file=sys.stderr)
+        print(tr("modal-cockpit: error: {message}", message=exc), file=sys.stderr)
         return exc.exit_code
     except CockpitError as exc:
-        print(f"modal-cockpit: error: {exc}", file=sys.stderr)
+        print(tr("modal-cockpit: error: {message}", message=exc), file=sys.stderr)
         return 2
     except KeyboardInterrupt:
-        print("modal-cockpit: interrupted", file=sys.stderr)
+        print(tr("modal-cockpit: interrupted"), file=sys.stderr)
         return 130
     except BrokenPipeError:
         devnull = os.open(os.devnull, os.O_WRONLY)
