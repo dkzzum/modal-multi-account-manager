@@ -73,52 +73,6 @@ def test_cli_transfer_requires_confirmation(tmp_path: Path):
     assert main(args + ["transfer", "alpha", "beta", "data"]) == 2
 
 
-def test_cli_transfer_passes_options(tmp_path: Path, monkeypatch, capsys):
-    captured = {}
-
-    def fake_transfer(self, source, destination, volume, **kwargs):
-        captured.update({"source": source, "destination": destination, "volume": volume, **kwargs})
-        return {
-            "source_volume": volume,
-            "destination_volume": kwargs.get("destination_volume") or volume,
-            "created_volume": True,
-            "files": 2,
-            "bytes": 12,
-        }
-
-    monkeypatch.setattr(ModalCockpit, "transfer_volume", fake_transfer)
-    args = base_args(tmp_path)
-    rc = main(
-        args
-        + [
-            "transfer",
-            "alpha",
-            "beta",
-            "data",
-            "--dest-volume",
-            "data-copy",
-            "--force",
-            "--yes",
-            "--source-env",
-            "main",
-            "--dest-env",
-            "backup",
-        ]
-    )
-
-    assert rc == 0
-    assert captured["source"] == "alpha"
-    assert captured["destination"] == "beta"
-    assert captured["volume"] == "data"
-    assert captured["destination_volume"] == "data-copy"
-    assert captured["force"] is True
-    assert captured["source_environment"] == "main"
-    assert captured["destination_environment"] == "backup"
-    output = capsys.readouterr().out
-    assert "transferred: data -> data-copy" in output
-    assert "source volumes were not modified or deleted" in output
-
-
 def test_confirmation_prompt_goes_to_stderr(monkeypatch, capsys):
     class TtyInput(io.StringIO):
         def isatty(self):
@@ -353,62 +307,6 @@ def test_exec_delivers_terminal_ctrl_c_exactly_once(tmp_path):
     os_module.close(master)
     assert os_module.waitstatus_to_exitcode(status) == 42
     assert counter.read_text() == "1"
-
-
-def test_sigterm_during_transfer_removes_plaintext_staging_and_stops_modal(tmp_path):
-    import os as os_module
-    import signal as signal_module
-    import subprocess as subprocess_module
-    import time as time_module
-
-    _seed_cli_account(tmp_path)
-    subprocess_module.run(
-        _cli(tmp_path, "add", "beta", "--token-id", "ak-beta-secret", "--token-secret", "-"),
-        input="as-beta-secret\n", text=True, env=_cli_env(tmp_path), check=True, capture_output=True,
-    )
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    marker = tmp_path / "modal.pid"
-    fake = bin_dir / "modal"
-    fake.write_text(
-        "#!/usr/bin/env python3\n"
-        "import json, os, pathlib, sys, time\n"
-        "args = sys.argv[1:]\n"
-        "if args[:2] == ['volume', 'list']:\n"
-        "    print(json.dumps([{'name': 'data'}] if os.environ['MODAL_PROFILE'] == 'alpha' else []))\n"
-        "elif args[:2] == ['volume', 'ls']:\n"
-        "    print(json.dumps([{'filename': 'secret.txt', 'type': 'file', 'size': 15}]))\n"
-        "elif args[:2] == ['volume', 'get']:\n"
-        "    pathlib.Path(args[-1], 'secret.txt').write_text('PLAINTEXT-DATA!')\n"
-        "    pathlib.Path(os.environ['FAKE_MODAL_PID']).write_text(str(os.getpid()))\n"
-        "    time.sleep(60)\n",
-        encoding="utf-8",
-    )
-    fake.chmod(0o755)
-    env = _cli_env(tmp_path, FAKE_MODAL_PID=str(marker))
-    env["PATH"] = f"{bin_dir}{os_module.pathsep}{env['PATH']}"
-    process = subprocess_module.Popen(
-        _cli(tmp_path, "transfer", "alpha", "beta", "data", "--yes"),
-        env=env, stdout=subprocess_module.DEVNULL, stderr=subprocess_module.DEVNULL, start_new_session=True,
-    )
-    deadline = time_module.time() + 30
-    while not marker.exists() and time_module.time() < deadline:
-        time_module.sleep(0.05)
-    modal_pid = int(marker.read_text())
-    process.send_signal(signal_module.SIGTERM)
-    assert process.wait(timeout=30) == 128 + signal_module.SIGTERM
-
-    leftovers = [path for path in (tmp_path / "store" / "tmp").rglob("*")]
-    assert leftovers == []
-    deadline = time_module.time() + 10
-    alive = True
-    while alive and time_module.time() < deadline:
-        try:
-            os_module.kill(modal_pid, 0)
-            time_module.sleep(0.05)
-        except ProcessLookupError:
-            alive = False
-    assert not alive
 
 
 def test_backups_prune_keeps_newest_and_requires_confirmation(tmp_path, capsys):

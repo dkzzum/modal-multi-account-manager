@@ -14,11 +14,13 @@ from typing import Any
 import tomlkit
 
 from .atomic import ensure_private_dir, write_text_atomic
+from .compare import compare_accounts
 from .doctor import run_doctor
 from .errors import CockpitError, ConfigError, ExternalCommandError, StoreError
 from .i18n import tr
 from .isolation import CREDENTIAL_ENV_VARS, isolated_environment
 from .modal_cli import ModalCli
+from .modal_sdk import ModalSdk
 from .signals import wait_forwarding_signals
 from .store import Store, canonical_json_bytes, validate_name
 from .toml_config import (
@@ -60,7 +62,8 @@ class ModalCockpit:
         self.store = Store(store_home)
         self.config_path = config_path.resolve()
         self.modal = ModalCli(self)
-        self.volumes = VolumeTransfer(self.modal, self.store)
+        self.sdk = ModalSdk(self.modal)
+        self.volumes = VolumeTransfer(self.sdk, self.store)
 
     def _load_config(self) -> LoadedModalConfig:
         return load_modal_config(self.config_path)
@@ -609,6 +612,18 @@ class ModalCockpit:
             reverse=True,
         )
 
+    def account_profile(self, alias: str) -> str:
+        return self.store.load_account(alias)["modal_profile"]
+
+    def account_token(self, alias: str) -> tuple[str, str] | None:
+        """Token id and secret of an account, or None when it does not use a token."""
+
+        section = self.store.load_account(alias)["section"]
+        token_id, token_secret = section.get("token_id"), section.get("token_secret")
+        if isinstance(token_id, str) and isinstance(token_secret, str) and token_id and token_secret:
+            return token_id, token_secret
+        return None
+
     def exec(self, alias: str, command: Sequence[str], *, keep_credential_env: bool = False) -> int:
         if not command:
             raise CockpitError(tr("exec requires a command after the account name"))
@@ -728,59 +743,26 @@ class ModalCockpit:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
     def list_volume_names(self, alias: str, *, environment: str | None = None) -> list[str]:
-        return self.modal.list_volume_names(alias, environment=environment)
+        return self.sdk.list_volume_names(alias, environment=environment)
 
     @staticmethod
     def validate_destination_volume_name(volume: str) -> str:
         return VolumeTransfer.validate_destination_volume_name(volume)
 
-    def transfer_volume(
-        self,
-        source_alias: str,
-        destination_alias: str,
-        volume: str,
-        *,
-        destination_volume: str | None = None,
-        force: bool = False,
-        staging_parent: Path | None = None,
-        source_environment: str | None = None,
-        destination_environment: str | None = None,
-        verify: bool = False,
-    ) -> dict[str, Any]:
-        return self.volumes.transfer_volume(
-            source_alias,
-            destination_alias,
-            volume,
-            destination_volume=destination_volume,
-            force=force,
-            staging_parent=staging_parent,
-            source_environment=source_environment,
-            destination_environment=destination_environment,
-            verify=verify,
-        )
+    def transfer_volume(self, source_alias: str, destination_alias: str, volume: str, **options: Any) -> dict[str, Any]:
+        """Copy one volume to another account; see ``VolumeTransfer.transfer_volume`` for the options."""
 
-    def transfer_volumes(
-        self,
-        source_alias: str,
-        destination_alias: str,
-        *,
-        volumes: Sequence[str] | None = None,
-        force: bool = False,
-        staging_parent: Path | None = None,
-        source_environment: str | None = None,
-        destination_environment: str | None = None,
-        verify: bool = False,
-    ) -> list[dict[str, Any]]:
-        return self.volumes.transfer_volumes(
-            source_alias,
-            destination_alias,
-            volumes=volumes,
-            force=force,
-            staging_parent=staging_parent,
-            source_environment=source_environment,
-            destination_environment=destination_environment,
-            verify=verify,
-        )
+        return self.volumes.transfer_volume(source_alias, destination_alias, volume, **options)
+
+    def transfer_volumes(self, source_alias: str, destination_alias: str, **options: Any) -> list[dict[str, Any]]:
+        """Copy several or all volumes; see ``VolumeTransfer.transfer_volumes`` for the options."""
+
+        return self.volumes.transfer_volumes(source_alias, destination_alias, **options)
+
+    def compare(self, source_alias: str, destination_alias: str, **options: Any) -> dict[str, Any]:
+        """Report what the source account has that the destination lacks; see ``compare_accounts``."""
+
+        return compare_accounts(self, source_alias, destination_alias, **options)
 
     def doctor(self, *, fix_permissions: bool = False) -> list[dict[str, str]]:
         return run_doctor(self, fix_permissions=fix_permissions)

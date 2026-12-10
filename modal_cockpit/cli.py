@@ -19,6 +19,7 @@ from .i18n import LANGUAGE_ENV, LANGUAGES, resolve_language, set_language, tr
 from .isolation import CREDENTIAL_ENV_VARS, ISOLATION_ENV_VARS
 from .modal_cli import ModalCli
 from .paths import coerce_path, default_modal_config_path, default_store_home
+from .transfer import format_size
 
 
 def build_cockpit(args: argparse.Namespace) -> ModalCockpit:
@@ -260,72 +261,69 @@ def cmd_env(args: argparse.Namespace) -> int:
     return 0
 
 
-def format_byte_count(value: int) -> str:
-    units = ("B", "KiB", "MiB", "GiB", "TiB")
-    amount = float(value)
-    for unit in units:
-        if amount < 1024 or unit == units[-1]:
-            if unit == "B":
-                return f"{int(amount)} B"
-            return f"{amount:.1f} {unit}"
-        amount /= 1024
-    return f"{value} B"
-
-
 def cmd_transfer(args: argparse.Namespace) -> int:
     cockpit = build_cockpit(args)
-    if args.all_volumes and args.volume:
-        raise CockpitError(tr("pass either one volume or --all-volumes, not both"))
-    if not args.all_volumes and not args.volume:
+    volumes = list(dict.fromkeys(args.volume))
+    if args.all_volumes and volumes:
+        raise CockpitError(tr("pass either volume names or --all-volumes, not both"))
+    if not args.all_volumes and not volumes:
         raise CockpitError(tr("pass a volume or --all-volumes"))
-    if args.all_volumes and args.destination_volume:
+    if args.destination_volume and (args.all_volumes or len(volumes) != 1):
         raise CockpitError(tr("--dest-volume can only be used when transferring one volume"))
 
     if args.source_account == args.destination_account:
         raise CockpitError(
-            tr(
-                "source and destination accounts are the same; transfer copies between different accounts "
-                "only"
-            )
+            tr("source and destination accounts are the same; transfer copies between different accounts only")
         )
     if args.destination_volume:
         cockpit.validate_destination_volume_name(args.destination_volume)
-    target = "all volumes" if args.all_volumes else f"volume {args.volume} -> {args.destination_volume or args.volume}"
-    if args.force:
-        action = tr("copy Modal volume data into another account and overwrite existing destination files")
-    else:
-        action = tr("copy Modal volume data into another account")
-    source_env = args.source_env or "default"
-    dest_env = args.dest_env or "default"
-    confirm_or_fail(
-        action,
-        args.yes,
-        f"{args.source_account}(env {source_env}) -> {args.destination_account}(env {dest_env}), {target}, force={args.force}",
-    )
-    staging_parent = Path(args.staging_dir).expanduser() if args.staging_dir else None
-    if args.volume:
+    if not args.dry_run:
+        if args.all_volumes:
+            target = "all volumes"
+        elif args.destination_volume:
+            target = f"volume {volumes[0]} -> {args.destination_volume}"
+        else:
+            target = "volumes " + ", ".join(volumes)
+        if args.remote:
+            action = tr(
+                "copy Modal volume data inside Modal; the token of the source account is sent to a container "
+                "of the destination account for the time of the copy"
+            )
+        elif args.force:
+            action = tr("copy Modal volume data into another account and overwrite existing destination files")
+        else:
+            action = tr("copy Modal volume data into another account")
+        source_env = args.source_env or "default"
+        dest_env = args.dest_env or "default"
+        confirm_or_fail(
+            action,
+            args.yes,
+            f"{args.source_account}(env {source_env}) -> {args.destination_account}(env {dest_env}), {target}, "
+            f"force={args.force}",
+        )
+    options = {
+        "force": args.force,
+        "staging_parent": Path(args.staging_dir).expanduser() if args.staging_dir else None,
+        "source_environment": args.source_env,
+        "destination_environment": args.dest_env,
+        "verify": args.verify,
+        "remote": args.remote,
+        "resume": not args.no_resume,
+        "dry_run": args.dry_run,
+    }
+    if len(volumes) == 1:
         results = [
             cockpit.transfer_volume(
                 args.source_account,
                 args.destination_account,
-                args.volume,
+                volumes[0],
                 destination_volume=args.destination_volume,
-                force=args.force,
-                staging_parent=staging_parent,
-                source_environment=args.source_env,
-                destination_environment=args.dest_env,
-                verify=args.verify,
+                **options,
             )
         ]
     else:
         results = cockpit.transfer_volumes(
-            args.source_account,
-            args.destination_account,
-            force=args.force,
-            staging_parent=staging_parent,
-            source_environment=args.source_env,
-            destination_environment=args.dest_env,
-            verify=args.verify,
+            args.source_account, args.destination_account, volumes=volumes or None, **options
         )
     total_files = sum(item["files"] for item in results)
     total_bytes = sum(item["bytes"] for item in results)
@@ -334,6 +332,7 @@ def cmd_transfer(args: argparse.Namespace) -> int:
             {
                 "source_account": args.source_account,
                 "destination_account": args.destination_account,
+                "dry_run": args.dry_run,
                 "volumes": results,
                 "total_volumes": len(results),
                 "total_files": total_files,
@@ -344,16 +343,24 @@ def cmd_transfer(args: argparse.Namespace) -> int:
     if not results:
         print(tr("no volumes found in source account"))
         return 0
+    if args.dry_run:
+        for item in results:
+            print_plan(item)
+        print(tr("dry run: nothing was changed"))
+        return 2 if any(item["needs_force"] and not args.force for item in results) else 0
     for item in results:
         created = tr(", created destination volume") if item["created_volume"] else ""
         verified = tr(", verified") if item.get("verified") else ""
         print(
             tr(
-                "transferred: {source} -> {destination} ({files} files, {size}{created}{verified})",
+                "transferred: {source} -> {destination} ({files} files, {size}; copied {copied}, already there "
+                "{skipped}{created}{verified})",
                 source=item["source_volume"],
                 destination=item["destination_volume"],
                 files=item["files"],
-                size=format_byte_count(item["bytes"]),
+                size=format_size(item["bytes"]),
+                copied=item["copied_files"],
+                skipped=item["skipped_files"],
                 created=created,
                 verified=verified,
             )
@@ -363,11 +370,114 @@ def cmd_transfer(args: argparse.Namespace) -> int:
             "transfer complete: {volumes} volumes, {files} files, {size}",
             volumes=len(results),
             files=total_files,
-            size=format_byte_count(total_bytes),
+            size=format_size(total_bytes),
         )
     )
     print(tr("source volumes were not modified or deleted"))
     return 0
+
+
+def print_plan(item: dict[str, Any]) -> None:
+    print(
+        tr(
+            "plan: {source} -> {destination} ({mode})",
+            source=item["source_volume"],
+            destination=item["destination_volume"],
+            mode=tr("inside Modal") if item["mode"] == "remote" else tr("through this computer"),
+        )
+    )
+    print(tr("  to copy:        {files} files, {size}", files=item["copy_files"], size=format_size(item["copy_bytes"])))
+    print(
+        tr("  already copied: {files} files, {size}", files=item["skipped_files"], size=format_size(item["skipped_bytes"]))
+    )
+    if item["create_volume"]:
+        print(tr("  destination:    the volume will be created"))
+    else:
+        print(tr("  destination:    the volume exists"))
+    if item["mode"] == "local" and item["copy_files"]:
+        print(tr("  local staging:  up to {size} at a time", size=format_size(item["staging_bytes"])))
+    if item["needs_force"]:
+        print(
+            tr(
+                "  blocked:        the destination has {count} files that modal-cockpit did not copy; --force "
+                "would overwrite {conflicts} of them and keep the rest",
+                count=item["conflicting_files"] + item["foreign_files"],
+                conflicts=item["conflicting_files"],
+            )
+        )
+
+
+def cmd_compare(args: argparse.Namespace) -> int:
+    cockpit = build_cockpit(args)
+    report = cockpit.compare(
+        args.source_account,
+        args.destination_account,
+        source_environment=args.source_env,
+        destination_environment=args.dest_env,
+    )
+    if args.json:
+        print_json(report)
+        return 0 if report["ready"] else 1
+    source, destination = report["source_account"], report["destination_account"]
+    volumes = report["volumes"]
+
+    def described(name: str) -> str:
+        size = volumes["source"][name]
+        return tr("{name} ({files} files, {size})", name=name, files=size["files"], size=format_size(size["bytes"]))
+
+    print(tr("volumes:"))
+    for name in volumes["missing"]:
+        print(tr("  missing in {destination}: {item}", destination=destination, item=described(name)))
+    for item in volumes["different"]:
+        print(
+            tr(
+                "  incomplete in {destination}: {item}; {missing} files missing, {different} files of another size",
+                destination=destination,
+                item=described(item["name"]),
+                missing=item["missing_files"],
+                different=item["different_files"],
+            )
+        )
+    for name in volumes["same"]:
+        print(tr("  same in both: {item}", item=described(name)))
+    if not volumes["source"]:
+        print(tr("  nothing in {source}", source=source))
+    unfinished = [*volumes["missing"], *(item["name"] for item in volumes["different"])]
+    if unfinished:
+        print(
+            tr(
+                "  copy them with: modal-cockpit transfer {source} {destination} {names}",
+                source=source,
+                destination=destination,
+                names=" ".join(shlex.quote(name) for name in unfinished),
+            )
+        )
+    hints = {
+        "secrets": tr("Modal does not reveal secret values: create them again in {destination}", destination=destination),
+        "apps": tr("deploy them from their source code to {destination}", destination=destination),
+        "environments": tr("create them in {destination}", destination=destination),
+    }
+    titles = {"secrets": tr("secrets:"), "apps": tr("deployed apps:"), "environments": tr("environments:")}
+    for kind in ("secrets", "apps", "environments"):
+        print(titles[kind])
+        if report[kind]["missing"]:
+            print(
+                tr(
+                    "  missing in {destination}: {names}",
+                    destination=destination,
+                    names=", ".join(report[kind]["missing"]),
+                )
+            )
+            print("  " + hints[kind])
+        if report[kind]["same"]:
+            print(tr("  in both: {names}", names=", ".join(report[kind]["same"])))
+        if not report[kind]["missing"] and not report[kind]["same"]:
+            print(tr("  nothing in {source}", source=source))
+    if report["ready"]:
+        print(tr("{destination} has everything {source} has", destination=destination, source=source))
+        return 0
+    print(tr("{destination} does not have everything {source} has yet", destination=destination, source=source))
+    return 1
 
 
 def cmd_backup(args: argparse.Namespace) -> int:
@@ -523,17 +633,36 @@ def make_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("transfer", help=tr("copy Modal volumes between managed accounts through local staging"))
     p.add_argument("source_account", help=tr("managed source account alias"))
     p.add_argument("destination_account", help=tr("managed destination account alias"))
-    p.add_argument("volume", nargs="?", help=tr("volume to copy; omit when using --all-volumes"))
+    p.add_argument("volume", nargs="*", help=tr("volumes to copy; omit when using --all-volumes"))
     p.add_argument("--all-volumes", action="store_true", help=tr("copy every volume visible in the source account"))
     p.add_argument("--dest-volume", "--destination-volume", dest="destination_volume", help=tr("destination volume name"))
     p.add_argument("--force", action="store_true", help=tr("overwrite existing destination files"))
     p.add_argument("--yes", action="store_true", help=tr("confirm remote writes without an interactive prompt"))
     p.add_argument("--json", action="store_true", help=tr("print machine-readable transfer summary"))
-    p.add_argument("--verify", action="store_true", help=tr("re-download destination and compare SHA-256 for copied files"))
+    p.add_argument("--verify", action="store_true", help=tr("read copied files back from the destination and compare SHA-256"))
     p.add_argument("--staging-dir", help=tr("directory used as the parent for temporary local transfer data"))
+    p.add_argument("--dry-run", action="store_true", help=tr("show what would be copied and change nothing"))
+    p.add_argument(
+        "--remote",
+        action="store_true",
+        help=tr("copy inside Modal instead of through this computer; sends the source token to the destination account"),
+    )
+    p.add_argument(
+        "--no-resume",
+        action="store_true",
+        help=tr("ignore what earlier runs copied and treat every existing destination file as foreign"),
+    )
     p.add_argument("--source-env", help=tr("Modal environment in the source account"))
     p.add_argument("--dest-env", "--destination-env", dest="dest_env", help=tr("Modal environment in the destination account"))
     p.set_defaults(func=cmd_transfer)
+
+    p = sub.add_parser("compare", help=tr("show what the source account has that the destination lacks"))
+    p.add_argument("source_account", help=tr("managed source account alias"))
+    p.add_argument("destination_account", help=tr("managed destination account alias"))
+    p.add_argument("--json", action="store_true", help=tr("machine-readable output"))
+    p.add_argument("--source-env", help=tr("Modal environment in the source account"))
+    p.add_argument("--dest-env", "--destination-env", dest="dest_env", help=tr("Modal environment in the destination account"))
+    p.set_defaults(func=cmd_compare)
 
     p = sub.add_parser("backup", help=tr("create an encrypted backup of the whole Modal config"))
     p.add_argument("--reason", default="manual", help=tr("backup reason label"))

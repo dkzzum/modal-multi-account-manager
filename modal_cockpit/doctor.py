@@ -42,6 +42,12 @@ def run_doctor(cockpit: ModalCockpit, *, fix_permissions: bool = False) -> list[
     else:
         add("warn", "modal-cli", tr("Modal CLI not found in PATH; account switching still works"))
 
+    if modal_path:
+        try:
+            add("ok", "modal-sdk", tr("Python of the Modal CLI, used for transfer and compare: {python}", python=cockpit.sdk.python()))
+        except Exception as exc:  # noqa: BLE001
+            add("warn", "modal-sdk", str(exc))
+
     try:
         cfg = cockpit._load_config()
         if cfg.exists:
@@ -131,6 +137,22 @@ def run_doctor(cockpit: ModalCockpit, *, fix_permissions: bool = False) -> list[
                 "encrypted backups: {backup_count}; old credentials in them stay decryptable, remove extra "
                 "ones with `modal-cockpit backups --prune --keep N`",
                 backup_count=backup_count,
+            ),
+        )
+
+    try:
+        state_count = sum(1 for _ in (cockpit.store.root / "transfers").glob("*.mctransfer"))
+    except OSError:
+        state_count = 0
+    if state_count:
+        add(
+            "ok",
+            "transfer-states",
+            tr(
+                "transfer states: {count}; they record which files were copied so that a transfer can continue, "
+                "and can be deleted from {directory} once a migration is finished",
+                count=state_count,
+                directory=cockpit.store.root / "transfers",
             ),
         )
 

@@ -25,6 +25,7 @@ from modal_cockpit.isolation import (
     TRANSPORT_ENV_VARS,
 )
 from modal_cockpit.modal_cli import MINIMUM_VERSION, ModalCli
+from modal_cockpit.modal_sdk import SCRIPTS
 
 from .conftest import read_toml
 
@@ -137,7 +138,9 @@ def test_modal_follows_a_cockpit_switch_and_cockpit_follows_modal(cockpit: Modal
     modal("profile", "activate", "alpha")
     assert cockpit.current_status()["active_profile"] == "alpha"
     assert cockpit.switch("alpha").changed is False
-    assert cockpit.doctor()[3] == {"level": "ok", "name": "active-profile", "message": "active profile: alpha"}
+    checks = {check["name"]: check for check in cockpit.doctor()}
+    assert checks["active-profile"] == {"level": "ok", "name": "active-profile", "message": "active profile: alpha"}
+    assert checks["modal-sdk"]["level"] == "ok"
 
 
 def test_exec_environment_pins_the_account_against_inherited_overrides(cockpit: ModalCockpit, monkeypatch):
@@ -183,15 +186,91 @@ def test_every_modal_setting_is_classified():
 @pytest.mark.parametrize(
     ("command", "expected"),
     [
-        (("volume", "list"), ("--json", "-e, --env")),
-        (("volume", "ls"), ("--json", "-e, --env", "VOLUME_NAME", "[PATH]")),
-        (("volume", "get"), ("-e, --env", "VOLUME_NAME", "REMOTE_PATH", "[LOCAL_DESTINATION]")),
-        (("volume", "put"), ("-f, --force", "-e, --env", "VOLUME_NAME", "LOCAL_PATH", "[REMOTE_PATH]")),
-        (("volume", "create"), ("-e, --env", "NAME")),
         (("token", "new"), ("--no-activate", "--expires-in")),
         (("token", "info"), ()),
+        (("secret", "list"), ("--json", "-e, --env")),
+        (("app", "list"), ("--json", "-e, --env")),
+        (("environment", "list"), ("--json",)),
     ],
 )
 def test_commands_and_flags_used_by_modal_cockpit_exist(command, expected):
     usage = modal(*command, "--help")
     assert [flag for flag in expected if flag not in usage] == []
+
+
+SDK_SURFACE = """
+import inspect, json, modal
+from modal.volume import FileEntry, FileEntryType
+
+def parameters(function):
+    return sorted(inspect.signature(function).parameters)
+
+print(json.dumps({
+    "version": modal.__version__,
+    "from_name": parameters(modal.Volume.from_name),
+    "listdir": parameters(modal.Volume.listdir),
+    "read_file": parameters(modal.Volume.read_file),
+    "read_file_into_fileobj": parameters(modal.Volume.read_file_into_fileobj),
+    "batch_upload": parameters(modal.Volume.batch_upload),
+    "commit": callable(modal.Volume.commit),
+    "create": parameters(modal.Volume.objects.create),
+    "list": parameters(modal.Volume.objects.list),
+    "from_credentials": parameters(modal.Client.from_credentials),
+    "from_dict": callable(modal.Secret.from_dict),
+    "is_local": modal.is_local(),
+    "enable_output": callable(modal.enable_output),
+    "function": parameters(modal.App.function),
+    "run": parameters(modal.App.run),
+    "entry_fields": sorted(FileEntry.__dataclass_fields__),
+    "entry_types": sorted(member.name for member in FileEntryType),
+}))
+"""
+
+
+def test_sdk_has_everything_the_volume_helpers_call(cockpit: ModalCockpit):
+    python = cockpit.sdk.python()
+    completed = subprocess.run([python, "-c", SDK_SURFACE], capture_output=True, text=True, timeout=120, check=False)
+    assert completed.returncode == 0, completed.stderr[-2000:]
+    surface = json.loads(completed.stdout.strip().splitlines()[-1])
+
+    assert ModalCli.read_version(MODAL) == tuple(int(part) for part in surface["version"].split(".")[:3])
+    assert {"name", "environment_name", "client"} <= set(surface["from_name"])
+    assert {"path", "recursive"} <= set(surface["listdir"])
+    assert "path" in surface["read_file"]
+    assert {"path", "fileobj", "progress_cb"} <= set(surface["read_file_into_fileobj"])
+    assert "force" in surface["batch_upload"]
+    assert {"name", "version", "environment_name"} <= set(surface["create"])
+    assert "environment_name" in surface["list"]
+    assert {"token_id", "token_secret"} <= set(surface["from_credentials"])
+    assert {"volumes", "secrets", "timeout", "cpu", "memory"} <= set(surface["function"])
+    assert "environment_name" in surface["run"]
+    assert surface["entry_fields"] == ["mtime", "path", "size", "type"]
+    assert {"FILE", "DIRECTORY", "SYMLINK", "FIFO", "SOCKET"} <= set(surface["entry_types"])
+    assert surface["commit"] and surface["from_dict"] and surface["enable_output"] and surface["is_local"] is True
+
+
+def test_helper_answers_under_the_interpreter_of_the_modal_cli(cockpit: ModalCockpit):
+    cockpit.add_token_account("alpha", profile=None, token_id=ALPHA[0], token_secret=ALPHA[1], activate=True)
+
+    info = cockpit.sdk.info("alpha")
+
+    assert info["protocol"] == 1
+    assert ModalCli.read_version(MODAL) == tuple(int(part) for part in info["modal_version"].split(".")[:3])
+
+
+def test_remote_copy_function_is_accepted_by_the_sdk(cockpit: ModalCockpit):
+    """The container side of remote_copy.py: importing it must define the app and its function."""
+
+    code = (
+        "import runpy, sys; module = runpy.run_path(sys.argv[1], run_name='remote_copy');"
+        "function = module['copy_files']; print(type(function).__name__, hasattr(function, 'remote_gen'))"
+    )
+    completed = subprocess.run(
+        [cockpit.sdk.python(), "-c", code, str(SCRIPTS / "remote_copy.py")],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr[-2000:]
+    assert completed.stdout.split() == ["Function", "True"]

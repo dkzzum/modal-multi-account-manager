@@ -1,0 +1,847 @@
+"""Volume transfer, driven through the real helper scripts and a fake ``modal`` package."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from modal_cockpit.cli import main
+from modal_cockpit.core import ModalCockpit
+from modal_cockpit.errors import CockpitError, ExternalCommandError
+from modal_cockpit.modal_sdk import interpreter_of
+from modal_cockpit.transfer import PlannedFile, TransferState, batches
+
+FILES = {"a.txt": "alpha", "b/c.txt": "nested", "b/d.bin": {"hex": "00ff10"}, "e.txt": "", "f.txt": "last one"}
+
+
+def seed(cockpit: ModalCockpit) -> list[str]:
+    cockpit.add_token_account("alpha", profile=None, token_id="ak-alpha", token_secret="as-alpha", activate=True)
+    cockpit.add_token_account("beta", profile=None, token_id="ak-beta", token_secret="as-beta")
+    messages: list[str] = []
+    cockpit.volumes.report = messages.append
+    return messages
+
+
+def volumes(alpha: dict | None = None, beta: dict | None = None) -> dict:
+    return {"profiles": {"alpha": {"volumes": alpha or {}}, "beta": {"volumes": beta or {}}}}
+
+
+def paths(records: list[dict]) -> list[str]:
+    return sorted(path for record in records for path in record.get("paths", [record.get("path")]) if path)
+
+
+# ---------------------------------------------------------------------------------------------- copying
+
+
+def test_copies_files_creates_the_destination_and_leaves_the_source_alone(cockpit, fake_modal):
+    seed(cockpit)
+    state = volumes(alpha={"data": dict(FILES)})
+    state["fs_versions"] = {"alpha:data": 2}
+    fake_modal.write(state)
+
+    result = cockpit.transfer_volume("alpha", "beta", "data")
+
+    assert fake_modal.volumes("beta") == {"data": FILES}
+    assert fake_modal.volumes("alpha") == {"data": FILES}
+    assert result == {
+        "source_account": "alpha",
+        "destination_account": "beta",
+        "source_volume": "data",
+        "destination_volume": "data",
+        "created_volume": True,
+        "mode": "local",
+        "files": 5,
+        "directories": 1,
+        "bytes": 22,
+        "copied_files": 5,
+        "copied_bytes": 22,
+        "skipped_files": 0,
+        "skipped_bytes": 0,
+        "verified": False,
+        "dry_run": False,
+    }
+    created = fake_modal.log("create_volume")
+    assert [(item["profile"], item["volume"], item["fs_version"]) for item in created] == [("beta", "data", 2)]
+    assert [path.name for path in (cockpit.store.root / "tmp").iterdir()] == []
+
+
+def test_awkward_names_and_contents_round_trip(cockpit, fake_modal):
+    seed(cockpit)
+    tricky = {
+        "Foo.txt": "upper",
+        "foo.txt": "lower",
+        ".hidden": "dot",
+        "empty": "",
+        "файл данных.txt": "кириллица",
+        "caf\u00e9/e\u0301.txt": "two spellings of an accent",
+        "line\nbreak.txt": "newline",
+        "back\\slash.txt": "backslash",
+        "--help": "looks like an option",
+        "$(touch pwned).txt": "looks like a command",
+        "emoji-\N{ROCKET}.bin": {"hex": "00ff00ff"},
+    }
+    fake_modal.write(volumes(alpha={"data": tricky}))
+
+    result = cockpit.transfer_volume("alpha", "beta", "data", destination_volume="copy", verify=True)
+
+    assert fake_modal.volumes("beta") == {"copy": tricky}
+    assert result["verified"] is True and result["files"] == len(tricky)
+    assert not (Path.cwd() / "pwned").exists()
+
+
+def test_all_volumes_or_a_chosen_few(cockpit, fake_modal):
+    seed(cockpit)
+    source = {"one": {"a": "1"}, "two": {"b": "2"}, "three": {"c": "3"}}
+    fake_modal.write(volumes(alpha=source))
+
+    chosen = cockpit.transfer_volumes("alpha", "beta", volumes=["three", "one", "three"])
+    assert [item["source_volume"] for item in chosen] == ["three", "one"]
+    assert fake_modal.volumes("beta") == {"one": {"a": "1"}, "three": {"c": "3"}}
+
+    everything = cockpit.transfer_volumes("alpha", "beta")
+    assert [item["source_volume"] for item in everything] == ["one", "three", "two"]
+    assert [item["copied_files"] for item in everything] == [0, 0, 1]
+    assert fake_modal.volumes("beta") == source
+
+
+def test_same_account_and_missing_volume_are_rejected(cockpit, fake_modal):
+    seed(cockpit)
+    fake_modal.write(volumes(alpha={"data": {"a": "1"}}))
+    with pytest.raises(CockpitError, match="between different accounts"):
+        cockpit.transfer_volume("alpha", "alpha", "data")
+    with pytest.raises(CockpitError, match="'nope' not found in account 'alpha'"):
+        cockpit.transfer_volume("alpha", "beta", "nope")
+
+
+def test_invalid_destination_name_fails_before_modal_is_called(cockpit, fake_modal):
+    seed(cockpit)
+    with pytest.raises(CockpitError, match="destination Modal volume"):
+        cockpit.transfer_volume("alpha", "beta", "data", destination_volume="bad/name")
+    assert fake_modal.log() == []
+
+
+def test_empty_volume_creates_an_empty_destination(cockpit, fake_modal):
+    seed(cockpit)
+    fake_modal.write(volumes(alpha={"data": {}}))
+
+    result = cockpit.transfer_volume("alpha", "beta", "data", verify=True)
+
+    assert fake_modal.volumes("beta") == {"data": {}}
+    assert (result["files"], result["created_volume"], result["verified"]) == (0, True, True)
+    assert fake_modal.log("upload", "download") == []
+
+
+def test_unsupported_entries_and_unsafe_paths_stop_the_transfer(cockpit, fake_modal):
+    seed(cockpit)
+    state = volumes(alpha={"links": {"a": "1"}, "escape": {"../evil": "x"}, "absolute": {"/etc/passwd": "x"}})
+    state["special"] = {"alpha:links": [{"path": "shortcut", "type": "SYMLINK"}]}
+    fake_modal.write(state)
+
+    with pytest.raises(CockpitError, match="unsupported entry 'shortcut' of type 'link'"):
+        cockpit.transfer_volume("alpha", "beta", "links")
+    for volume in ("escape", "absolute"):
+        with pytest.raises(CockpitError, match="unsafe"):
+            cockpit.transfer_volume("alpha", "beta", volume)
+    assert fake_modal.volumes("beta") == {}
+    assert fake_modal.log("download", "upload", "create_volume") == []
+
+
+def test_accounts_and_environments_are_pinned_and_force_never_reaches_the_source(cockpit, fake_modal, monkeypatch):
+    seed(cockpit)
+    fake_modal.write(volumes(alpha={"data": {"a.txt": "new"}}, beta={"data": {"a.txt": "old"}}))
+    for name in ("MODAL_ENVIRONMENT", "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET", "MODAL_SERVER_URL", "MODAL_PROFILE"):
+        monkeypatch.setenv(name, "inherited-override")
+
+    cockpit.transfer_volume(
+        "alpha", "beta", "data", force=True, verify=True, source_environment="main", destination_environment="backup"
+    )
+
+    log = fake_modal.log()
+    assert fake_modal.volumes("beta") == {"data": {"a.txt": "new"}}
+    assert all(record["inherited"] == [] for record in log)
+    assert all(record["config_path"] == str(cockpit.config_path) for record in log)
+    assert {record["profile"] for record in log if record["op"] in ("download",)} == {"alpha"}
+    assert {record["profile"] for record in log if record["op"] in ("upload", "read_file")} == {"beta"}
+    assert [record["force"] for record in log if record["op"] == "upload"] == [True]
+    assert {record["environment"] for record in log if record["profile"] == "alpha"} == {"main"}
+    assert {record["environment"] for record in log if record["profile"] == "beta"} == {"backup"}
+
+
+def test_progress_is_reported_on_stderr_and_never_on_stdout(cockpit, fake_modal, capfd):
+    cockpit.add_token_account("alpha", profile=None, token_id="ak-alpha", token_secret="as-alpha", activate=True)
+    cockpit.add_token_account("beta", profile=None, token_id="ak-beta", token_secret="as-beta")
+    fake_modal.write(volumes(alpha={"data": dict(FILES)}))
+
+    cockpit.transfer_volume("alpha", "beta", "data")
+
+    captured = capfd.readouterr()
+    assert captured.out == ""
+    assert "data: 5 files (22 B) to copy, 0 already copied" in captured.err
+    assert "data: 5/5 files, 22 B of 22 B" in captured.err
+
+
+def test_custom_staging_directory_is_used_and_left_empty(cockpit, fake_modal, tmp_path: Path, monkeypatch):
+    seed(cockpit)
+    fake_modal.write(volumes(alpha={"data": dict(FILES)}))
+    staging_parent = tmp_path / "large-disk"
+    seen: list[Path] = []
+    upload = cockpit.sdk.upload
+    monkeypatch.setattr(
+        cockpit.sdk, "upload", lambda alias, volume, files, **options: (seen.extend(p for _, p in files), upload(alias, volume, files, **options))
+    )
+
+    cockpit.transfer_volume("alpha", "beta", "data", staging_parent=staging_parent)
+
+    assert seen and all(staging_parent in path.parents for path in seen)
+    assert list(staging_parent.iterdir()) == []
+
+
+def test_staging_holds_one_portion_at_a_time(cockpit, fake_modal, monkeypatch):
+    seed(cockpit)
+    source = {f"file-{index:02d}": "x" * 10 for index in range(12)}
+    fake_modal.write(volumes(alpha={"data": source}))
+    cockpit.volumes.local_batch_bytes = 30
+    staged_sizes: list[int] = []
+    upload = cockpit.sdk.upload
+
+    def measuring_upload(alias, volume, files, **options):
+        directory = files[0][1].parent
+        staged_sizes.append(sum(path.stat().st_size for path in directory.iterdir()))
+        return upload(alias, volume, files, **options)
+
+    monkeypatch.setattr(cockpit.sdk, "upload", measuring_upload)
+
+    plan = cockpit.transfer_volume("alpha", "beta", "data", dry_run=True)
+    cockpit.transfer_volume("alpha", "beta", "data")
+
+    assert plan["staging_bytes"] == 30
+    assert staged_sizes == [30, 30, 30, 30]
+    assert fake_modal.volumes("beta") == {"data": source}
+
+
+def test_batches_respect_both_limits_and_never_split_or_drop_a_file():
+    files = [PlannedFile(str(index), size, 0) for index, size in enumerate([5, 5, 50, 1, 1, 1, 1])]
+    groups = list(batches(files, max_bytes=10, max_files=3))
+    assert [[item.size for item in group] for group in groups] == [[5, 5], [50], [1, 1, 1], [1]]
+    assert [item for group in groups for item in group] == files
+    assert list(batches([], 10, 3)) == []
+
+
+def test_not_enough_disk_space_is_reported_before_anything_is_copied(cockpit, fake_modal, monkeypatch):
+    seed(cockpit)
+    fake_modal.write(volumes(alpha={"data": dict(FILES)}))
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: shutil._ntuple_diskusage(100, 99, 1))
+
+    with pytest.raises(CockpitError, match="not enough free space for staging .* --staging-dir or use --remote"):
+        cockpit.transfer_volume("alpha", "beta", "data")
+
+    assert fake_modal.volumes("beta") == {}
+    assert fake_modal.log("download", "create_volume") == []
+
+
+# ---------------------------------------------------------------------------------- existing destination
+
+
+def test_foreign_data_in_the_destination_needs_force(cockpit, fake_modal):
+    seed(cockpit)
+    destination = {"a.txt": "someone else's", "theirs.txt": "keep me"}
+    fake_modal.write(volumes(alpha={"data": dict(FILES)}, beta={"data": dict(destination)}))
+
+    with pytest.raises(CockpitError, match=r"already has data that modal-cockpit did not copy \(2 files"):
+        cockpit.transfer_volume("alpha", "beta", "data")
+    assert fake_modal.volumes("beta") == {"data": destination}
+    assert fake_modal.log("download", "upload") == []
+
+    result = cockpit.transfer_volume("alpha", "beta", "data", force=True, verify=True)
+
+    assert fake_modal.volumes("beta") == {"data": {**FILES, "theirs.txt": "keep me"}}
+    assert result["copied_files"] == 5 and result["verified"] is True
+
+
+def test_only_foreign_files_elsewhere_in_the_destination_also_need_force(cockpit, fake_modal):
+    seed(cockpit)
+    fake_modal.write(volumes(alpha={"data": {"a.txt": "1"}}, beta={"data": {"other.txt": "theirs"}}))
+    with pytest.raises(CockpitError, match="already has data"):
+        cockpit.transfer_volume("alpha", "beta", "data")
+
+
+def test_hostile_file_names_are_escaped_in_errors(cockpit, fake_modal):
+    seed(cockpit)
+    hostile = "evil\x1b[2J\x1b]0;owned\x07.txt"
+    fake_modal.write(volumes(alpha={"data": {"a.txt": "1"}}, beta={"data": {hostile: "x"}}))
+    with pytest.raises(CockpitError) as error:
+        cockpit.transfer_volume("alpha", "beta", "data")
+    assert "\x1b" not in str(error.value) and "\x07" not in str(error.value)
+    assert "evil" in str(error.value)
+
+
+def test_every_volume_is_planned_before_the_first_one_is_copied(cockpit, fake_modal):
+    seed(cockpit)
+    fake_modal.write(volumes(alpha={"aaa": {"a": "1"}, "zzz": {"z": "2"}}, beta={"zzz": {"z": "foreign"}}))
+
+    with pytest.raises(CockpitError, match="'zzz' already has data"):
+        cockpit.transfer_volumes("alpha", "beta")
+
+    assert fake_modal.volumes("beta") == {"zzz": {"z": "foreign"}}
+
+
+def test_unusable_volume_names_stop_a_batch_before_copying(cockpit, fake_modal):
+    seed(cockpit)
+    fake_modal.write(volumes(alpha={"aaa": {"a": "1"}, "ap-" + "Z" * 22: {"b": "2"}}))
+    with pytest.raises(CockpitError, match="ap-ZZZ"):
+        cockpit.transfer_volumes("alpha", "beta")
+    assert fake_modal.volumes("beta") == {}
+
+
+def test_batch_error_names_the_failed_volume_and_the_finished_ones(cockpit, fake_modal):
+    seed(cockpit)
+    state = volumes(alpha={"first": {"a": "1"}, "second": {"b": "2"}})
+    state["fail_reads"] = {"alpha:second": ["b"]}
+    fake_modal.write(state)
+
+    with pytest.raises(CockpitError) as error:
+        cockpit.transfer_volumes("alpha", "beta")
+
+    assert "transfer of volume 'second' failed after 1/2 successful volumes [first]" in str(error.value)
+    assert fake_modal.volumes("beta")["first"] == {"a": "1"}
+
+
+# ---------------------------------------------------------------------------------------- verification
+
+
+def test_verify_reads_every_copied_file_back_from_the_destination(cockpit, fake_modal):
+    seed(cockpit)
+    fake_modal.write(volumes(alpha={"data": dict(FILES)}))
+
+    result = cockpit.transfer_volume("alpha", "beta", "data", verify=True)
+
+    assert result["verified"] is True
+    read_back = fake_modal.log("read_file")
+    assert {record["profile"] for record in read_back} == {"beta"}
+    assert paths(read_back) == sorted(FILES)
+
+
+def test_verify_detects_a_corrupted_upload_and_the_next_run_repairs_it(cockpit, fake_modal):
+    seed(cockpit)
+    state = volumes(alpha={"data": dict(FILES)})
+    state["corrupt_uploads"] = {"beta:data": True}
+    fake_modal.write(state)
+
+    with pytest.raises(CockpitError, match="verification failed for 5 files"):
+        cockpit.transfer_volume("alpha", "beta", "data", verify=True)
+    assert fake_modal.volumes("beta")["data"] != FILES
+
+    fake_modal.change(corrupt_uploads={})
+    result = cockpit.transfer_volume("alpha", "beta", "data", verify=True)
+
+    assert fake_modal.volumes("beta") == {"data": FILES}
+    assert result["verified"] is True and result["copied_files"] == 5
+
+
+def test_a_download_that_does_not_match_the_listing_is_never_uploaded(cockpit, fake_modal):
+    seed(cockpit)
+    state = volumes(alpha={"data": {"a.txt": "alpha"}})
+    state["corrupt_downloads"] = {"alpha:data": True}
+    fake_modal.write(state)
+
+    with pytest.raises(CockpitError, match="download of volume 'data' is incomplete: sizes differ for 'a.txt'"):
+        cockpit.transfer_volume("alpha", "beta", "data")
+
+    assert fake_modal.volumes("beta") == {"data": {}}
+    assert fake_modal.log("upload") == []
+
+
+def test_files_that_appear_in_the_destination_during_a_verified_copy_are_reported(cockpit, fake_modal, monkeypatch):
+    seed(cockpit)
+    fake_modal.write(volumes(alpha={"data": {"a.txt": "alpha"}}))
+    upload = cockpit.sdk.upload
+
+    def upload_while_someone_else_writes(alias, volume, files, **options):
+        upload(alias, volume, files, **options)
+        fake_modal.set_file("beta", "data", "intruder.txt", "not from the source")
+
+    monkeypatch.setattr(cockpit.sdk, "upload", upload_while_someone_else_writes)
+
+    with pytest.raises(CockpitError, match="not in the source: 'intruder.txt'"):
+        cockpit.transfer_volume("alpha", "beta", "data", verify=True)
+
+
+def test_destination_must_hold_every_file_when_the_copy_ends(cockpit, fake_modal, monkeypatch):
+    seed(cockpit)
+    fake_modal.write(volumes(alpha={"data": {"a.txt": "alpha", "b.txt": "beta"}}))
+    upload = cockpit.sdk.upload
+
+    def upload_then_lose_a_file(alias, volume, files, **options):
+        upload(alias, volume, files, **options)
+        state = fake_modal.read()
+        del state["profiles"]["beta"]["volumes"]["data"]["b.txt"]
+        fake_modal.write(state)
+
+    monkeypatch.setattr(cockpit.sdk, "upload", upload_then_lose_a_file)
+
+    with pytest.raises(CockpitError, match="is incomplete after the copy: 'b.txt'"):
+        cockpit.transfer_volume("alpha", "beta", "data")
+
+
+# ---------------------------------------------------------------------------------------------- resuming
+
+
+def test_an_interrupted_transfer_continues_where_it_stopped_without_force(cockpit, fake_modal):
+    seed(cockpit)
+    cockpit.volumes.local_batch_files = 2
+    fake_modal.write({**volumes(alpha={"data": dict(FILES)}), "uploads_before_failure": 1})
+
+    with pytest.raises(ExternalCommandError, match="injected upload failure"):
+        cockpit.transfer_volume("alpha", "beta", "data")
+    assert sorted(fake_modal.volumes("beta")["data"]) == ["a.txt", "b/c.txt"]
+
+    fake_modal.clear_log()
+    result = cockpit.transfer_volume("alpha", "beta", "data")
+
+    assert fake_modal.volumes("beta") == {"data": FILES}
+    assert (result["copied_files"], result["skipped_files"], result["created_volume"]) == (3, 2, False)
+    assert paths(fake_modal.log("download")) == ["b/d.bin", "e.txt", "f.txt"]
+    assert [path.name for path in (cockpit.store.root / "tmp").iterdir()] == []
+
+
+@pytest.mark.parametrize("verify", [False, True])
+def test_a_crash_right_after_an_upload_does_not_block_or_repeat_the_copy(cockpit, fake_modal, monkeypatch, verify):
+    seed(cockpit)
+    fake_modal.write(volumes(alpha={"data": dict(FILES)}))
+    with monkeypatch.context() as crash, pytest.raises(KeyboardInterrupt):
+        crash.setattr(TransferState, "finish", lambda *args, **kwargs: (_ for _ in ()).throw(KeyboardInterrupt()))
+        cockpit.transfer_volume("alpha", "beta", "data")
+    assert fake_modal.volumes("beta") == {"data": FILES}
+
+    fake_modal.clear_log()
+    cockpit.volumes.report = lambda message: None
+    result = cockpit.transfer_volume("alpha", "beta", "data", verify=verify)
+
+    assert fake_modal.log("download", "upload") == []
+    assert result["verified"] is verify
+    assert paths(fake_modal.log("read_file")) == (sorted(FILES) if verify else [])
+
+
+def test_a_second_run_copies_nothing_and_does_not_verify_twice(cockpit, fake_modal):
+    seed(cockpit)
+    fake_modal.write(volumes(alpha={"data": dict(FILES)}))
+    cockpit.transfer_volume("alpha", "beta", "data", verify=True)
+    fake_modal.clear_log()
+
+    result = cockpit.transfer_volume("alpha", "beta", "data", verify=True)
+
+    assert (result["copied_files"], result["skipped_files"], result["verified"]) == (0, 5, True)
+    assert fake_modal.log("download", "upload", "read_file") == []
+
+
+def test_an_unverified_copy_is_read_back_by_a_later_verifying_run(cockpit, fake_modal):
+    seed(cockpit)
+    fake_modal.write(volumes(alpha={"data": dict(FILES)}))
+    cockpit.transfer_volume("alpha", "beta", "data")
+    fake_modal.set_file("beta", "data", "a.txt", "ALPHA")  # same size, different content
+    fake_modal.clear_log()
+
+    result = cockpit.transfer_volume("alpha", "beta", "data", verify=True)
+
+    assert fake_modal.volumes("beta") == {"data": FILES}
+    assert paths(fake_modal.log("download")) == ["a.txt"]
+    assert result["verified"] is True
+
+
+def test_a_source_file_that_changed_is_copied_again(cockpit, fake_modal):
+    seed(cockpit)
+    fake_modal.write(volumes(alpha={"data": dict(FILES)}))
+    cockpit.transfer_volume("alpha", "beta", "data")
+    fake_modal.set_file("alpha", "data", "a.txt", "alpha, now longer")
+    fake_modal.set_file("alpha", "data", "new.txt", "added later")
+    fake_modal.change(mtimes={"alpha:data": {"f.txt": 1_800_000_000}})
+    fake_modal.clear_log()
+
+    result = cockpit.transfer_volume("alpha", "beta", "data")
+
+    assert fake_modal.volumes("beta") == fake_modal.volumes("alpha")
+    assert paths(fake_modal.log("download")) == ["a.txt", "f.txt", "new.txt"]
+    assert (result["copied_files"], result["skipped_files"]) == (3, 3)
+
+
+def test_a_destination_file_changed_by_someone_else_is_not_overwritten_without_force(cockpit, fake_modal):
+    seed(cockpit)
+    fake_modal.write(volumes(alpha={"data": dict(FILES)}))
+    cockpit.transfer_volume("alpha", "beta", "data")
+    fake_modal.set_file("beta", "data", "a.txt", "edited in the new account")
+
+    with pytest.raises(CockpitError, match=r"did not copy \(1 files, for example 'a.txt'\)"):
+        cockpit.transfer_volume("alpha", "beta", "data")
+    assert fake_modal.volumes("beta")["data"]["a.txt"] == "edited in the new account"
+
+    cockpit.transfer_volume("alpha", "beta", "data", force=True)
+    assert fake_modal.volumes("beta") == {"data": FILES}
+
+
+def test_no_resume_treats_earlier_copies_as_foreign(cockpit, fake_modal):
+    seed(cockpit)
+    fake_modal.write(volumes(alpha={"data": dict(FILES)}))
+    cockpit.transfer_volume("alpha", "beta", "data")
+
+    with pytest.raises(CockpitError, match="already has data"):
+        cockpit.transfer_volume("alpha", "beta", "data", resume=False)
+    result = cockpit.transfer_volume("alpha", "beta", "data", resume=False, force=True)
+    assert result["copied_files"] == 5
+
+
+def test_transfer_state_is_encrypted_private_and_tied_to_one_destination(cockpit, fake_modal):
+    seed(cockpit)
+    fake_modal.write(volumes(alpha={"data": {"secret-project/plan.txt": "x"}, "other": {"y": "1"}}))
+    cockpit.transfer_volume("alpha", "beta", "data")
+    cockpit.transfer_volume("alpha", "beta", "data", destination_volume="second-copy")
+    cockpit.transfer_volume("alpha", "beta", "other")
+
+    directory = cockpit.store.root / "transfers"
+    files = sorted(directory.iterdir())
+    assert len(files) == 3
+    assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+    for path in files:
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert "secret-project" not in path.read_text(encoding="utf-8") and "plan.txt" not in path.name
+
+
+def test_unreadable_transfer_state_is_reported_with_a_way_out(cockpit, fake_modal):
+    seed(cockpit)
+    fake_modal.write(volumes(alpha={"data": dict(FILES)}))
+    cockpit.transfer_volume("alpha", "beta", "data")
+    (state_file,) = (cockpit.store.root / "transfers").iterdir()
+    state_file.write_text("garbage", encoding="utf-8")
+
+    with pytest.raises(CockpitError, match="--no-resume"):
+        cockpit.transfer_volume("alpha", "beta", "data")
+    assert cockpit.transfer_volume("alpha", "beta", "data", resume=False, force=True)["copied_files"] == 5
+
+
+def test_dry_run_reports_the_plan_and_changes_nothing(cockpit, fake_modal):
+    seed(cockpit)
+    fake_modal.write(volumes(alpha={"data": dict(FILES)}, beta={"data": {"a.txt": "foreign", "x": "1"}}))
+    before = fake_modal.read()
+
+    plan = cockpit.transfer_volume("alpha", "beta", "data", dry_run=True)
+    fresh = cockpit.transfer_volume("alpha", "beta", "data", destination_volume="new", dry_run=True)
+
+    assert fake_modal.read() == before
+    assert not (cockpit.store.root / "transfers").exists()
+    assert fake_modal.log("download", "upload", "create_volume", "read_file") == []
+    assert (plan["dry_run"], plan["needs_force"], plan["conflicting_files"], plan["foreign_files"]) == (True, True, 1, 1)
+    assert (plan["copy_files"], plan["create_volume"], plan["staging_bytes"]) == (5, False, 22)
+    assert (fresh["needs_force"], fresh["create_volume"], fresh["copy_bytes"], fresh["mode"]) == (False, True, 22, "local")
+
+
+def test_crash_marker_is_removed_after_success_and_after_failure(cockpit, fake_modal):
+    seed(cockpit)
+    state = volumes(alpha={"good": {"a": "1"}, "bad": {"b": "2"}})
+    state["fail_reads"] = {"alpha:bad": ["b"]}
+    fake_modal.write(state)
+    tmp = cockpit.store.root / "tmp"
+
+    cockpit.transfer_volume("alpha", "beta", "good")
+    assert list(tmp.glob("transfer-journal-*.json")) == []
+    with pytest.raises(ExternalCommandError, match="injected read failure"):
+        cockpit.transfer_volume("alpha", "beta", "bad")
+    assert list(tmp.iterdir()) == []
+
+
+# ------------------------------------------------------------------------------------------ inside Modal
+
+
+def test_remote_copy_runs_in_the_destination_account_with_the_source_token(cockpit, fake_modal):
+    seed(cockpit)
+    fake_modal.write(volumes(alpha={"data": dict(FILES)}))
+    cockpit.volumes.remote_batch_files = 2
+
+    result = cockpit.transfer_volume("alpha", "beta", "data", remote=True, verify=True)
+
+    assert fake_modal.volumes("beta") == {"data": FILES}
+    assert (result["mode"], result["verified"], result["copied_files"]) == ("remote", True, 5)
+    log = fake_modal.log()
+    calls = [record for record in log if record["op"] == "remote_call"]
+    assert len(calls) == 3 and {record["profile"] for record in calls} == {"beta"}
+    assert calls[0]["secret_keys"] == ["MODAL_COCKPIT_SOURCE_TOKEN_ID", "MODAL_COCKPIT_SOURCE_TOKEN_SECRET"]
+    assert {record["for_profile"] for record in log if record["op"] == "client_from_credentials"} == {"alpha"}
+    assert [record["op"] for record in log if record["op"] in ("app_run", "app_stop")] == ["app_run", "app_stop"]
+    assert {record["profile"] for record in log if record["op"] == "commit"} == {"beta"}
+    # Nothing is staged on this computer and nothing is uploaded from it.
+    assert [record for record in log if record["op"] in ("download", "upload")] == []
+
+
+def test_remote_copy_resumes_and_repairs_a_failed_verification(cockpit, fake_modal):
+    seed(cockpit)
+    state = volumes(alpha={"data": dict(FILES)})
+    state["corrupt_uploads"] = {"beta:data": True}
+    fake_modal.write(state)
+
+    with pytest.raises(CockpitError, match="verification failed for 5 files"):
+        cockpit.transfer_volume("alpha", "beta", "data", remote=True, verify=True)
+
+    fake_modal.change(corrupt_uploads={})
+    result = cockpit.transfer_volume("alpha", "beta", "data", remote=True, verify=True)
+    assert fake_modal.volumes("beta") == {"data": FILES}
+    assert result["copied_files"] == 5
+
+    fake_modal.clear_log()
+    again = cockpit.transfer_volume("alpha", "beta", "data", remote=True, verify=True)
+    assert (again["copied_files"], again["skipped_files"]) == (0, 5)
+    assert fake_modal.log("remote_call", "app_run") == []
+
+
+def test_remote_copy_continues_after_a_failed_batch(cockpit, fake_modal):
+    seed(cockpit)
+    cockpit.volumes.remote_batch_files = 2
+    state = volumes(alpha={"data": dict(FILES)})
+    state["fail_reads"] = {"alpha:data": ["e.txt"]}
+    fake_modal.write(state)
+
+    with pytest.raises(ExternalCommandError, match="injected read failure"):
+        cockpit.transfer_volume("alpha", "beta", "data", remote=True)
+    assert sorted(fake_modal.volumes("beta")["data"]) == ["a.txt", "b/c.txt"]
+
+    fake_modal.change(fail_reads={})
+    result = cockpit.transfer_volume("alpha", "beta", "data", remote=True)
+    assert fake_modal.volumes("beta") == {"data": FILES}
+    assert (result["copied_files"], result["skipped_files"]) == (3, 2)
+
+
+def test_remote_copy_never_shows_the_source_token(cockpit, fake_modal, capfd):
+    cockpit.add_token_account("alpha", profile=None, token_id="ak-alpha", token_secret="source-secret-value", activate=True)
+    cockpit.add_token_account("beta", profile=None, token_id="ak-beta", token_secret="as-beta")
+    state = volumes(alpha={"data": {"a.txt": "1"}})
+    state["tokens"] = {}  # the fake rejects the token, like Modal would reject a revoked one
+    fake_modal.write(state)
+
+    with pytest.raises(ExternalCommandError) as error:
+        cockpit.transfer_volume("alpha", "beta", "data", remote=True)
+
+    captured = capfd.readouterr()
+    assert "unknown token" in str(error.value)
+    assert "source-secret-value" not in captured.out + captured.err + str(error.value)
+    assert "source-secret-value" not in fake_modal.log_path.read_text(encoding="utf-8")
+
+
+def test_remote_copy_needs_a_token_in_the_source_account(cockpit, fake_modal):
+    oauth = {"oauth_refresh_token": "refresh-123456", "oauth_client_id": "client-123456", "oauth_jwt_key": "jwt-123456"}
+    cockpit.import_profile_section("alpha", profile=None, section=oauth, activate=True, reason="test")
+    cockpit.add_token_account("beta", profile=None, token_id="ak-beta", token_secret="as-beta")
+    cockpit.volumes.report = lambda message: None
+    fake_modal.write(volumes(alpha={"data": {"a.txt": "1"}}))
+
+    with pytest.raises(CockpitError, match="--remote needs a source account with token credentials"):
+        cockpit.transfer_volume("alpha", "beta", "data", remote=True)
+    assert fake_modal.log("remote_call", "create_volume") == []
+
+
+# ------------------------------------------------------------------------------------- the helper process
+
+
+def test_helper_restores_a_missing_profile_and_hides_credentials_it_prints(cockpit, fake_modal, capfd):
+    secrets = {"oauth_refresh_token": "refresh-value-123456", "oauth_client_id": "client-id-123456", "oauth_jwt_key": "jwt-key-123456"}
+    cockpit.add_token_account("alpha", profile=None, token_id="ak-alpha", token_secret="as-alpha", activate=True)
+    cockpit.import_profile_section("sso", profile=None, section=secrets, reason="test")
+    cockpit.config_path.write_text('[alpha]\ntoken_id = "ak-alpha"\ntoken_secret = "as-alpha"\nactive = true\n', encoding="utf-8")
+    state = {"profiles": {"sso": {"volumes": {"data": {}}}}, "leak_config": True}
+    fake_modal.write(state)
+
+    with pytest.raises(ExternalCommandError) as error:
+        cockpit.sdk.inventory("sso", "data")
+
+    shown = capfd.readouterr()
+    everything = shown.out + shown.err + str(error.value)
+    assert "[sso]" in shown.err, "the profile is written back to the config before the helper starts"
+    assert [value for value in (*secrets.values(), "as-alpha") if value in everything] == []
+    assert "[redacted]" in shown.err and "[redacted]" in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("script", "message"),
+    [
+        ("print('not json')", "malformed output"),
+        ("import json; print(json.dumps({'no': 'type'}))", "malformed output"),
+        ("import sys; sys.exit(3)", "exited with code 3 without a result"),
+        ("import json; print(json.dumps({'type': 'result', 'data': {'entries': 5}}))", "malformed output"),
+        ("import json; print(json.dumps({'type': 'result', 'data': {'volumes': 'x'}}))", "malformed output"),
+    ],
+)
+def test_broken_helper_output_fails_closed(cockpit, fake_modal, tmp_path: Path, monkeypatch, script, message):
+    seed(cockpit)
+    launcher = tmp_path / "python"
+    launcher.write_text(f"#!/bin/sh\nexec {sys.executable} -c \"{script}\"\n", encoding="utf-8")
+    launcher.chmod(0o755)
+    monkeypatch.setenv("MODAL_COCKPIT_MODAL_PYTHON", str(launcher))
+    cockpit.sdk._python = None
+
+    with pytest.raises(ExternalCommandError, match=message):
+        cockpit.sdk.inventory("alpha", "data") if "entries" in script or "volumes" not in script else cockpit.sdk.list_volume_names("alpha")
+
+
+def test_interpreter_is_read_from_the_modal_console_script(tmp_path: Path):
+    def script(text: str) -> str:
+        path = tmp_path / f"modal-{abs(hash(text))}"
+        path.write_text(text, encoding="utf-8")
+        return str(path)
+
+    assert interpreter_of(script("#!/opt/tools/modal/bin/python3.13\nimport sys\n")) == "/opt/tools/modal/bin/python3.13"
+    assert interpreter_of(script("#!/usr/bin/env python3\n")) == shutil.which("python3")
+    long_path = "/a/very/long/path/bin/python"
+    assert interpreter_of(script(f"#!/bin/sh\n'''exec' \"{long_path}\" \"$0\" \"$@\"\n' '''\nimport sys\n")) == long_path
+    assert interpreter_of(script("\x7fELF binary")) is None
+    assert interpreter_of(str(tmp_path / "missing")) is None
+
+
+# ------------------------------------------------------------------------------------------ command line
+
+
+def cli(cockpit: ModalCockpit, *args: str) -> list[str]:
+    return ["--home", str(cockpit.store.root), "--config-path", str(cockpit.config_path), *args]
+
+
+def test_cli_passes_every_option(cockpit, monkeypatch, capsys):
+    captured = {}
+
+    def fake_transfer(self, source, destination, volume, **options):
+        captured.update(source=source, destination=destination, volume=volume, **options)
+        name = options.get("destination_volume") or volume
+        return {
+            "source_volume": volume, "destination_volume": name, "created_volume": True, "files": 2, "bytes": 12,
+            "copied_files": 2, "skipped_files": 0, "verified": True,
+        }
+
+    monkeypatch.setattr(ModalCockpit, "transfer_volume", fake_transfer)
+    rc = main(
+        cli(
+            cockpit, "transfer", "alpha", "beta", "data", "--dest-volume", "data-copy", "--force", "--yes", "--verify",
+            "--remote", "--no-resume", "--source-env", "main", "--dest-env", "backup", "--staging-dir", "/big/disk",
+        )
+    )
+
+    assert rc == 0
+    assert captured == {
+        "source": "alpha",
+        "destination": "beta",
+        "volume": "data",
+        "destination_volume": "data-copy",
+        "force": True,
+        "staging_parent": Path("/big/disk"),
+        "source_environment": "main",
+        "destination_environment": "backup",
+        "verify": True,
+        "remote": True,
+        "resume": False,
+        "dry_run": False,
+    }
+    output = capsys.readouterr().out
+    assert "transferred: data -> data-copy (2 files, 12 B; copied 2, already there 0, created destination volume, verified)" in output
+    assert "source volumes were not modified or deleted" in output
+
+
+def test_cli_json_is_machine_readable_and_progress_stays_on_stderr(cockpit, fake_modal, capfd):
+    seed(cockpit)
+    fake_modal.write(volumes(alpha={"data": dict(FILES)}))
+
+    rc = main(cli(cockpit, "transfer", "alpha", "beta", "data", "--yes", "--json", "--verify"))
+
+    captured = capfd.readouterr()
+    payload = json.loads(captured.out)
+    assert rc == 0
+    assert (payload["total_volumes"], payload["total_files"], payload["dry_run"]) == (1, 5, False)
+    assert payload["volumes"][0]["verified"] is True
+    assert "data: 5/5 files" in captured.err
+
+
+def test_cli_copies_several_named_volumes(cockpit, fake_modal, capsys):
+    seed(cockpit)
+    fake_modal.write(volumes(alpha={"one": {"a": "1"}, "two": {"b": "2"}, "three": {"c": "3"}}))
+
+    assert main(cli(cockpit, "transfer", "alpha", "beta", "one", "three", "--yes")) == 0
+    assert sorted(fake_modal.volumes("beta")) == ["one", "three"]
+    assert "transfer complete: 2 volumes, 2 files" in capsys.readouterr().out
+
+    assert main(cli(cockpit, "transfer", "alpha", "beta", "one", "two", "--dest-volume", "x", "--yes")) == 2
+    assert main(cli(cockpit, "transfer", "alpha", "beta", "one", "--all-volumes", "--yes")) == 2
+    assert main(cli(cockpit, "transfer", "alpha", "beta", "--yes")) == 2
+
+
+def test_cli_dry_run_needs_no_confirmation_and_says_when_force_is_required(cockpit, fake_modal, capsys):
+    seed(cockpit)
+    fake_modal.write(volumes(alpha={"data": dict(FILES), "clean": {"a": "1"}}, beta={"data": {"a.txt": "foreign"}}))
+    before = fake_modal.read()
+
+    assert main(cli(cockpit, "transfer", "alpha", "beta", "clean", "--dry-run")) == 0
+    clean = capsys.readouterr().out
+    assert "plan: clean -> clean (through this computer)" in clean
+    assert "to copy:        1 files, 1 B" in clean and "the volume will be created" in clean
+    assert "dry run: nothing was changed" in clean
+
+    assert main(cli(cockpit, "transfer", "alpha", "beta", "data", "--dry-run", "--remote")) == 2
+    blocked = capsys.readouterr().out
+    assert "plan: data -> data (inside Modal)" in blocked
+    assert "blocked:        the destination has 1 files that modal-cockpit did not copy" in blocked
+    assert fake_modal.read() == before
+
+
+def test_cli_asks_before_writing_and_names_the_token_in_remote_mode(cockpit, fake_modal, monkeypatch, capsys):
+    seed(cockpit)
+    fake_modal.write(volumes(alpha={"data": {"a": "1"}}))
+
+    assert main(cli(cockpit, "transfer", "alpha", "beta", "data")) == 2
+    assert main(cli(cockpit, "transfer", "alpha", "beta", "data", "--remote")) == 2
+    assert fake_modal.volumes("beta") == {}
+    capsys.readouterr()
+
+    class Terminal:
+        def isatty(self):
+            return True
+
+        def readline(self):
+            return "no\n"
+
+    monkeypatch.setattr(sys, "stdin", Terminal())
+    assert main(cli(cockpit, "transfer", "alpha", "beta", "data", "--remote")) == 2
+    assert "the token of the source account is sent to a container of the destination account" in capsys.readouterr().err
+
+
+def test_sigterm_stops_the_helper_and_removes_plaintext_staging(cockpit, fake_modal, tmp_path: Path):
+    seed(cockpit)
+    marker = tmp_path / "helper.pid"
+    fake_modal.write({**volumes(alpha={"data": {"secret.txt": "PLAINTEXT-DATA!"}}), "hang_download": True})
+    env = {**os.environ, "FAKE_MODAL_PID": str(marker)}
+    process = subprocess.Popen(
+        [sys.executable, "-m", "modal_cockpit", *cli(cockpit, "transfer", "alpha", "beta", "data", "--yes")],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    deadline = time.time() + 30
+    while not marker.exists() and time.time() < deadline:
+        time.sleep(0.05)
+    helper = int(marker.read_text())
+    staged = [path for path in (cockpit.store.root / "tmp").rglob("*") if path.is_file() and path.suffix != ".json"]
+    assert [path.read_text() for path in staged] == ["PLAINTEXT-DATA!"]
+
+    process.send_signal(signal.SIGTERM)
+    assert process.wait(timeout=30) == 128 + signal.SIGTERM
+
+    assert list((cockpit.store.root / "tmp").rglob("*")) == []
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        try:
+            os.kill(helper, 0)
+            time.sleep(0.05)
+        except ProcessLookupError:
+            break
+    else:
+        pytest.fail("the helper process survived")

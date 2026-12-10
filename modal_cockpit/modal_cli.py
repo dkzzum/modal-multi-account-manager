@@ -5,12 +5,11 @@ import os
 import re
 import shutil
 import subprocess
-from collections.abc import Sequence
-from typing import Any, Protocol
+from collections.abc import Callable, Sequence
+from typing import IO, Any, Protocol
 
 from .errors import ExternalCommandError
 from .i18n import tr
-from .store import validate_name
 
 MINIMUM_VERSION = (1, 6, 0)
 
@@ -24,11 +23,44 @@ class AccountContext(Protocol):
 
     def account_secrets(self, alias: str) -> list[str]: ...
 
+    def account_profile(self, alias: str) -> str: ...
+
+    def account_token(self, alias: str) -> tuple[str, str] | None: ...
+
 
 def _write_all(fd: int, data: bytes) -> None:
     view = memoryview(data)
     while view:
         view = view[os.write(fd, view):]
+
+
+def relay_redacted(stream: IO[bytes], redact: Callable[[bytes], bytes]) -> None:
+    """Copy a child's output to stderr as it arrives, never splitting a secret across two writes."""
+
+    pending = b""
+    while True:
+        chunk = stream.read1(4096)  # type: ignore[attr-defined]
+        if not chunk:
+            break
+        pending += chunk
+        cut = max(pending.rfind(separator) for separator in (b"\n", b"\r", b" ", b"\t"))
+        if cut < 0 and len(pending) <= 1 << 20:
+            continue
+        cut = len(pending) if cut < 0 else cut + 1
+        emit, pending = pending[:cut], pending[cut:]
+        _write_all(2, redact(emit))
+    if pending:
+        _write_all(2, redact(pending))
+
+
+def stop_process(process: subprocess.Popen[Any]) -> None:
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
 
 
 class ModalCli:
@@ -72,9 +104,9 @@ class ModalCli:
     def redact(text: str) -> str:
         return re.sub(r"\b(?:ak|as)-[A-Za-z0-9_-]+\b", "[redacted]", text)
 
-    def redact_for_alias(self, text: str, alias: str) -> str:
+    def redact_for_alias(self, text: str, alias: str, extra_secrets: Sequence[str] = ()) -> str:
         redacted = self.redact(text)
-        for secret in self.accounts.account_secrets(alias):
+        for secret in (*self.accounts.account_secrets(alias), *extra_secrets):
             redacted = redacted.replace(secret, "[redacted]")
         return redacted
 
@@ -84,30 +116,11 @@ class ModalCli:
     def run_streaming_redacted(self, command: list[str], env: dict[str, str], alias: str) -> int:
         process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         assert process.stdout is not None
-        pending = b""
         try:
-            while True:
-                chunk = process.stdout.read1(4096)
-                if not chunk:
-                    break
-                pending += chunk
-                cut = max(pending.rfind(separator) for separator in (b"\n", b"\r", b" ", b"\t"))
-                if cut < 0 and len(pending) <= 1 << 20:
-                    continue
-                cut = len(pending) if cut < 0 else cut + 1
-                emit, pending = pending[:cut], pending[cut:]
-                _write_all(2, self._redact_bytes_for_alias(emit, alias))
-            if pending:
-                _write_all(2, self._redact_bytes_for_alias(pending, alias))
+            relay_redacted(process.stdout, lambda data: self._redact_bytes_for_alias(data, alias))
             return process.wait()
         except BaseException:
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+            stop_process(process)
             raise
         finally:
             process.stdout.close()
@@ -115,17 +128,6 @@ class ModalCli:
     @staticmethod
     def environment_args(environment: str | None) -> list[str]:
         return ["-e", environment] if environment else []
-
-    @staticmethod
-    def decode_ls_path(value: str) -> str:
-        try:
-            return value.encode("utf-8").decode("unicode_escape")
-        except UnicodeError as exc:
-            raise ExternalCommandError(
-                tr(
-                    "modal volume ls returned an incorrectly escaped filename",
-                )
-            ) from exc
 
     def run(
         self,
@@ -138,9 +140,7 @@ class ModalCli:
         modal = self.executable()
         if modal is None:
             raise ExternalCommandError(
-                tr(
-                    "Modal CLI not found in PATH; install modal before running transfer",
-                )
+tr("Modal CLI not found in PATH; install modal first")
             )
         env = self.accounts.build_exec_environment(alias)
         command = [modal, *args]
@@ -186,54 +186,15 @@ class ModalCli:
             )
         return completed
 
-    def list_volume_names(self, alias: str, *, environment: str | None = None) -> list[str]:
-        completed = self.run(
-            alias,
-            ["volume", "list", "--json", *self.environment_args(environment)],
-            capture_output=True,
-        )
-        if not (completed.stdout or "").strip():
-            raise ExternalCommandError(tr("modal volume list returned empty stdout"))
-        try:
-            rows = json.loads(completed.stdout)
-        except json.JSONDecodeError as exc:
-            raise ExternalCommandError(tr("modal volume list returned invalid JSON")) from exc
-        if not isinstance(rows, list):
-            raise ExternalCommandError(tr("modal volume list returned an unexpected JSON format"))
-        names: list[str] = []
-        for row in rows:
-            if not isinstance(row, dict) or not isinstance(row.get("name"), str):
-                raise ExternalCommandError(tr("modal volume list returned an unexpected JSON row"))
-            names.append(row["name"])
-        return sorted(names)
+    def json_rows(self, alias: str, args: Sequence[str]) -> list[dict[str, Any]]:
+        """Run a Modal CLI listing command with ``--json`` and return its rows."""
 
-    def list_volume_entries(
-        self,
-        alias: str,
-        volume: str,
-        *,
-        path: str = "/",
-        environment: str | None = None,
-    ) -> list[dict[str, Any]]:
-        volume = validate_name(volume, label=tr("Modal volume name"))
-        completed = self.run(
-            alias,
-            ["volume", "ls", "--json", *self.environment_args(environment), volume, path],
-            capture_output=True,
-        )
-        if not (completed.stdout or "").strip():
-            raise ExternalCommandError(tr("modal volume ls returned empty stdout"))
+        completed = self.run(alias, [*args, "--json"], capture_output=True)
+        command = " ".join(args[:2])
         try:
-            rows = json.loads(completed.stdout)
+            rows = json.loads(completed.stdout or "")
         except json.JSONDecodeError as exc:
-            raise ExternalCommandError(tr("modal volume ls returned invalid JSON")) from exc
-        if not isinstance(rows, list):
-            raise ExternalCommandError(tr("modal volume ls returned an unexpected JSON format"))
-        for row in rows:
-            if not isinstance(row, dict) or not isinstance(row.get("filename"), str) or not isinstance(row.get("type"), str):
-                raise ExternalCommandError(tr("modal volume ls returned an unexpected JSON row"))
+            raise ExternalCommandError(tr("modal {command} returned invalid JSON", command=command)) from exc
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise ExternalCommandError(tr("modal {command} returned an unexpected JSON format", command=command))
         return rows
-
-    def create_volume(self, alias: str, volume: str, *, environment: str | None = None) -> None:
-        volume = validate_name(volume, label=tr("Modal volume name"))
-        self.run(alias, ["volume", "create", *self.environment_args(environment), volume], capture_output=True)

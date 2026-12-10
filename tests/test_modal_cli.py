@@ -8,8 +8,6 @@ from pathlib import Path
 import pytest
 
 from modal_cockpit.errors import ExternalCommandError
-from modal_cockpit.modal_cli import ModalCli
-from modal_cockpit.transfer import VolumeTransfer
 
 from .conftest import read_toml
 
@@ -21,24 +19,6 @@ def fake_modal(tmp_path: Path, monkeypatch, script: str) -> None:
     modal.write_text("#!/bin/sh\n" + script, encoding="utf-8")
     modal.chmod(0o755)
     monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
-
-
-def test_ls_filenames_are_decoded_the_way_modal_escapes_them(cockpit, tmp_path: Path, monkeypatch):
-    names = ["plain.txt", "файл данных.txt", "caf\xe9.txt", "line\nbreak.txt", "back\\slash.txt", "emoji-\N{ROCKET}.bin"]
-
-    def as_modal_prints(name: str) -> str:
-        return name.encode("unicode_escape").decode("utf-8")
-
-    assert [ModalCli.decode_ls_path(as_modal_prints(name)) for name in names] == names
-
-    cockpit.add_token_account("alpha", profile=None, token_id="ak-alpha", token_secret="as-alpha", activate=True)
-    monkeypatch.setattr(VolumeTransfer, "_filesystem_collision_flags", lambda self, root: (False, False))
-    monkeypatch.setattr(
-        cockpit.modal,
-        "list_volume_entries",
-        lambda *a, **k: [{"filename": as_modal_prints(name), "type": "file", "size": 1} for name in names],
-    )
-    assert sorted(cockpit.volumes.inventory_volume("alpha", "data", collision_root=tmp_path)) == sorted(names)
 
 
 def test_modal_output_redacts_credentials_that_do_not_look_like_tokens(cockpit, tmp_path: Path, monkeypatch, capfd):

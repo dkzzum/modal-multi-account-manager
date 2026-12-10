@@ -65,7 +65,14 @@ def test_russian_text_lives_only_in_the_catalog():
 
 
 def test_translations_are_really_russian():
-    same_in_both = {"verify: modal token info OK", "backup: {backup_id}", "backups:"}
+    same_in_both = {
+        "verify: modal token info OK",
+        "backup: {backup_id}",
+        "backups:",
+        "volumes:",
+        "secrets:",
+        "environments:",
+    }
     untranslated = [en for en, ru in MESSAGES.items() if not CYRILLIC.search(ru) and en not in same_in_both]
     assert untranslated == []
 
