@@ -18,6 +18,7 @@ from modal_cockpit.errors import (
     ExternalCommandError,
     StoreError,
 )
+from modal_cockpit.transfer import VolumeTransfer
 
 from .conftest import read_toml
 
@@ -718,7 +719,7 @@ def test_staging_tree_rejects_symlink_without_following_it(tmp_path: Path):
     (staging / "link").symlink_to(outside)
 
     with pytest.raises(CockpitError, match="symlink/special"):
-        ModalCockpit._inspect_staging_tree(staging)
+        VolumeTransfer._inspect_staging_tree(staging)
 
     assert outside.read_text(encoding="utf-8") == "secret"
 
@@ -868,14 +869,14 @@ def test_transfer_all_volumes_error_includes_failed_and_completed_volumes(cockpi
         monkeypatch,
         {"profiles": {"alpha": {"volumes": {"one": {"1": "1"}, "two": {"2": "2"}}}, "beta": {"volumes": {}}}},
     )
-    original_transfer = cockpit._transfer_volume_unlocked
+    original_transfer = cockpit.volumes._transfer_volume_unlocked
 
     def fail_second(*args, **kwargs):
         if args[2] == "two":
             raise ExternalCommandError("injected upload failure")
         return original_transfer(*args, **kwargs)
 
-    monkeypatch.setattr(cockpit, "_transfer_volume_unlocked", fail_second)
+    monkeypatch.setattr(cockpit.volumes, "_transfer_volume_unlocked", fail_second)
 
     with pytest.raises(CockpitError) as excinfo:
         cockpit.transfer_volumes("alpha", "beta")
@@ -892,14 +893,14 @@ def test_list_volume_names_fails_closed_on_malformed_json(cockpit, monkeypatch):
     class Completed:
         stdout = "not-json"
 
-    monkeypatch.setattr(cockpit, "_run_modal", lambda *args, **kwargs: Completed())
+    monkeypatch.setattr(cockpit.modal, "run", lambda *args, **kwargs: Completed())
     with pytest.raises(ExternalCommandError, match="некорректный JSON"):
         cockpit.list_volume_names("alpha")
 
     class BadRows:
         stdout = '[{"no_name": "x"}]'
 
-    monkeypatch.setattr(cockpit, "_run_modal", lambda *args, **kwargs: BadRows())
+    monkeypatch.setattr(cockpit.modal, "run", lambda *args, **kwargs: BadRows())
     with pytest.raises(ExternalCommandError, match="неожиданную строку JSON"):
         cockpit.list_volume_names("alpha")
 
@@ -1087,25 +1088,25 @@ def test_package_version_matches_project_metadata():
 
 def test_inventory_rejects_traversal_and_unsupported_entries(cockpit, tmp_path: Path, monkeypatch):
     cockpit.add_token_account("alpha", profile=None, token_id="ak-alpha", token_secret="as-alpha", activate=True)
-    monkeypatch.setattr(ModalCockpit, "_filesystem_collision_flags", lambda self, root: (False, False))
+    monkeypatch.setattr(VolumeTransfer, "_filesystem_collision_flags", lambda self, root: (False, False))
 
     def rows(entries):
         return [{"filename": path, "type": kind, "size": 1} for path, kind in entries]
 
-    monkeypatch.setattr(cockpit, "list_volume_entries", lambda *a, **k: rows([("../evil", "file")]))
+    monkeypatch.setattr(cockpit.modal, "list_volume_entries", lambda *a, **k: rows([("../evil", "file")]))
     with pytest.raises(CockpitError, match="небезопасный"):
-        cockpit.inventory_volume("alpha", "data", collision_root=tmp_path)
+        cockpit.volumes.inventory_volume("alpha", "data", collision_root=tmp_path)
 
-    monkeypatch.setattr(cockpit, "list_volume_entries", lambda *a, **k: rows([("link", "link")]))
+    monkeypatch.setattr(cockpit.modal, "list_volume_entries", lambda *a, **k: rows([("link", "link")]))
     with pytest.raises(CockpitError, match="unsupported entry"):
-        cockpit.inventory_volume("alpha", "data", collision_root=tmp_path)
+        cockpit.volumes.inventory_volume("alpha", "data", collision_root=tmp_path)
 
 
 def test_inventory_rejects_case_and_unicode_collisions(cockpit, tmp_path: Path, monkeypatch):
     cockpit.add_token_account("alpha", profile=None, token_id="ak-alpha", token_secret="as-alpha", activate=True)
-    monkeypatch.setattr(ModalCockpit, "_filesystem_collision_flags", lambda self, root: (True, True))
+    monkeypatch.setattr(VolumeTransfer, "_filesystem_collision_flags", lambda self, root: (True, True))
     monkeypatch.setattr(
-        cockpit,
+        cockpit.modal,
         "list_volume_entries",
         lambda *a, **k: [
             {"filename": "Foo.txt", "type": "file", "size": 1},
@@ -1114,7 +1115,7 @@ def test_inventory_rejects_case_and_unicode_collisions(cockpit, tmp_path: Path, 
     )
 
     with pytest.raises(CockpitError, match="конфликтуют"):
-        cockpit.inventory_volume("alpha", "data", collision_root=tmp_path)
+        cockpit.volumes.inventory_volume("alpha", "data", collision_root=tmp_path)
 
 
 def test_invalid_destination_volume_fails_before_any_modal_command(cockpit):
@@ -1152,8 +1153,8 @@ def test_empty_modal_json_stdout_fails_closed(cockpit, monkeypatch):
 
     cockpit.add_token_account("alpha", profile=None, token_id="ak-alpha", token_secret="as-alpha", activate=True)
     monkeypatch.setattr(
-        cockpit,
-        "_run_modal",
+        cockpit.modal,
+        "run",
         lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout="", stderr=""),
     )
 
@@ -1240,7 +1241,7 @@ def test_streaming_modal_output_redacts_token_like_and_exact_secret(cockpit, tmp
     monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
 
     with pytest.raises(ExternalCommandError):
-        cockpit._run_modal("alpha", ["volume", "get"])
+        cockpit.modal.run("alpha", ["volume", "get"])
 
     captured = capfd.readouterr()
     assert "ak-alpha-secret" not in captured.err
@@ -1260,7 +1261,7 @@ def test_transfer_journal_removed_after_success_and_failure(cockpit, monkeypatch
     cockpit.transfer_volume("alpha", "beta", "vol1")
     assert not list(tmp_dir.glob("transfer-journal-*.json"))
 
-    monkeypatch.setattr(ModalCockpit, "_inspect_staging_tree", staticmethod(lambda *a, **k: (_ for _ in ()).throw(CockpitError("boom"))))
+    monkeypatch.setattr(VolumeTransfer, "_inspect_staging_tree", staticmethod(lambda *a, **k: (_ for _ in ()).throw(CockpitError("boom"))))
     with pytest.raises(CockpitError):
         cockpit.transfer_volume("alpha", "beta", "vol1", force=True)
     assert not list(tmp_dir.glob("transfer-journal-*.json"))
@@ -1428,7 +1429,7 @@ def test_streaming_redaction_never_splits_a_secret_across_chunks(cockpit, tmp_pa
             f"import sys\nsys.stdout.write('x' * {pad} + ' as-beta-not-alias as-alpha ' + 'y' * 5000)\n",
             encoding="utf-8",
         )
-        cockpit._run_modal_streaming_redacted([sys.executable, str(script)], dict(os.environ), "alpha")
+        cockpit.modal.run_streaming_redacted([sys.executable, str(script)], dict(os.environ), "alpha")
         err = capfd.readouterr().err
         if "beta-not-alias" in err or "alpha " in err.replace("[redacted]", ""):
             leaked.append(pad)
@@ -1458,7 +1459,7 @@ def test_verify_flags_unexpected_destination_files_without_force(cockpit, tmp_pa
         monkeypatch,
         {"profiles": {"alpha": {"volumes": {"data": {"a.txt": "hello"}}}, "beta": {"volumes": {}}}},
     )
-    original_manifest = ModalCockpit._file_manifest
+    original_manifest = VolumeTransfer._file_manifest
 
     def manifest_with_intruder(self, root, files):
         result = original_manifest(self, root, files)
@@ -1466,7 +1467,7 @@ def test_verify_flags_unexpected_destination_files_without_force(cockpit, tmp_pa
             result["intruder.txt"] = (1, "0" * 64)
         return result
 
-    monkeypatch.setattr(ModalCockpit, "_file_manifest", manifest_with_intruder)
+    monkeypatch.setattr(VolumeTransfer, "_file_manifest", manifest_with_intruder)
     with pytest.raises(CockpitError, match="intruder.txt"):
         cockpit.transfer_volume("alpha", "beta", "data", verify=True)
 
@@ -1597,7 +1598,7 @@ def test_streaming_output_is_shown_promptly_not_buffered(cockpit, tmp_path: Path
     os.dup2(write_fd, 2)
     try:
         worker = threading.Thread(
-            target=cockpit._run_modal_streaming_redacted, args=([sys.executable, str(script)], dict(os.environ), "alpha")
+            target=cockpit.modal.run_streaming_redacted, args=([sys.executable, str(script)], dict(os.environ), "alpha")
         )
         worker.start()
         ready, _, _ = select.select([read_fd], [], [], 3)
@@ -1673,7 +1674,7 @@ def test_volume_file_names_are_escaped_in_error_messages(cockpit, tmp_path: Path
     staging = tmp_path / "staging"
     staging.mkdir()
     with pytest.raises(CockpitError) as error:
-        ModalCockpit._validate_downloaded_inventory({hostile: ("file", 1)}, staging, volume="data")
+        VolumeTransfer._validate_downloaded_inventory({hostile: ("file", 1)}, staging, volume="data")
     assert "\x1b" not in str(error.value) and "\x07" not in str(error.value)
     assert "evil" in str(error.value)
 

@@ -5,7 +5,6 @@ import getpass
 import json
 import os
 import shlex
-import shutil
 import signal
 import subprocess
 import sys
@@ -14,12 +13,10 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .core import (
-    CREDENTIAL_ENV_VARS,
-    ISOLATION_ENV_VARS,
-    ModalCockpit,
-)
+from .core import ModalCockpit
 from .errors import CockpitError, ExternalCommandError
+from .isolation import CREDENTIAL_ENV_VARS, ISOLATION_ENV_VARS
+from .modal_cli import ModalCli
 from .paths import coerce_path, default_modal_config_path, default_store_home
 
 
@@ -103,7 +100,7 @@ def cmd_login(args: argparse.Namespace) -> int:
 
 
 def verify_after_switch(cockpit: ModalCockpit, alias: str) -> int:
-    modal = shutil.which("modal")
+    modal = ModalCli.executable()
     if not modal:
         print("verify: Modal CLI не найден, проверка пропущена", file=sys.stderr)
         return 1

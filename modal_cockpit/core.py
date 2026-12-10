@@ -2,19 +2,10 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import json
 import os
-import re
-import secrets
-import select
 import shutil
-import signal
-import stat
 import subprocess
-import sys
 import tempfile
-import time
-import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,13 +13,15 @@ from typing import Any
 
 import tomlkit
 
-from .atomic import ensure_private_dir, exclusive_lock, write_text_atomic
-from .crypto import utc_now
+from .atomic import ensure_private_dir, write_text_atomic
+from .doctor import run_doctor
 from .errors import CockpitError, ConfigError, ExternalCommandError, StoreError
+from .isolation import CREDENTIAL_ENV_VARS, isolated_environment
+from .modal_cli import ModalCli
+from .signals import wait_forwarding_signals
 from .store import Store, canonical_json_bytes, validate_name
 from .toml_config import (
     LoadedModalConfig,
-    active_profiles,
     detect_active_profile,
     ensure_no_multiple_active,
     load_modal_config,
@@ -39,43 +32,8 @@ from .toml_config import (
     upsert_profile_section,
     validate_rendered_config,
 )
+from .transfer import VolumeTransfer
 
-CREDENTIAL_ENV_VARS = (
-    "MODAL_TOKEN_ID",
-    "MODAL_TOKEN_SECRET",
-    "MODAL_OAUTH_REFRESH_TOKEN",
-    "MODAL_OAUTH_CLIENT_ID",
-    "MODAL_OAUTH_CLIENT_SECRET",
-    "MODAL_OAUTH_JWT_KEY",
-)
-TRANSPORT_ENV_VARS = (
-    "MODAL_ENVIRONMENT",
-    "MODAL_SERVER_URL",
-    "MODAL_STREAMS_URL",
-    "MODAL_OVERRIDE_HEADERS",
-    "MODAL_DISABLE_API_PROXY",
-    "MODAL_IS_REMOTE",
-)
-TERMINAL_ENV_VARS = (
-    "FORCE_COLOR",
-    "FORCE_TERMINAL",
-    "TTY_COMPATIBLE",
-)
-RUNTIME_ENV_VARS = (
-    "MODAL_TASK_ID",
-    "MODAL_WORKER_ID",
-    "MODAL_IMAGE_ID",
-    "MODAL_SYNC_ENTRYPOINT",
-    "MODAL_FUNCTION_RUNTIME",
-    "MODAL_FUNCTION_RUNTIME_DEBUG",
-    "MODAL_RUNTIME_PERF_RECORD",
-    "MODAL_USE_CONTROL_PLANE_SIDECAR_CREATE",
-    "MODAL_HEARTBEAT_INTERVAL",
-    "MODAL_CUDA_CHECKPOINT_PATH",
-    "MODAL_RESTORE_STATE_PATH",
-    "MODAL_SNAPSHOT_DEBUG",
-)
-ISOLATION_ENV_VARS = TRANSPORT_ENV_VARS + RUNTIME_ENV_VARS + TERMINAL_ENV_VARS
 OAUTH_CONFIG_KEYS = (
     "oauth_refresh_token",
     "oauth_client_id",
@@ -84,17 +42,6 @@ OAUTH_CONFIG_KEYS = (
 )
 TOKEN_CONFIG_KEYS = ("token_id", "token_secret")
 AUTH_CONFIG_KEYS = TOKEN_CONFIG_KEYS + OAUTH_CONFIG_KEYS
-FORWARDED_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
-# Lives in the same process group as `exec` and its command and reports every signal it gets, which
-# tells a signal sent to the whole group (the command already has it) from one sent to modal-cockpit alone.
-SIGNAL_CANARY = """import os, signal
-def report(signum, frame):
-    os.write(1, bytes([signum]))
-for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-    signal.signal(signum, report)
-while os.read(0, 1):
-    pass
-"""
 
 
 @dataclass
@@ -111,6 +58,8 @@ class ModalCockpit:
     def __init__(self, store_home: Path, config_path: Path):
         self.store = Store(store_home)
         self.config_path = config_path.resolve()
+        self.modal = ModalCli(self)
+        self.volumes = VolumeTransfer(self.modal, self.store)
 
     def _load_config(self) -> LoadedModalConfig:
         return load_modal_config(self.config_path)
@@ -610,15 +559,20 @@ class ModalCockpit:
 
     def build_exec_environment(self, alias: str, *, keep_credential_env: bool = False) -> dict[str, str]:
         account = self.store.load_account(alias)
-        env = os.environ.copy()
-        env["MODAL_PROFILE"] = account["modal_profile"]
-        env["MODAL_CONFIG_PATH"] = str(self.config_path)
-        for name in ISOLATION_ENV_VARS:
-            env.pop(name, None)
-        if not keep_credential_env:
-            for name in CREDENTIAL_ENV_VARS:
-                env.pop(name, None)
-        return env
+        return isolated_environment(account["modal_profile"], self.config_path, keep_credential_env=keep_credential_env)
+
+    def account_secrets(self, alias: str) -> list[str]:
+        """Credential values of an account, longest first, for redacting Modal CLI output."""
+
+        try:
+            section = self.store.load_account(alias)["section"]
+        except CockpitError:
+            section = {}
+        return sorted(
+            (value for key in AUTH_CONFIG_KEYS if isinstance((value := section.get(key)), str) and len(value) >= 6),
+            key=len,
+            reverse=True,
+        )
 
     def exec(self, alias: str, command: Sequence[str], *, keep_credential_env: bool = False) -> int:
         if not command:
@@ -633,713 +587,9 @@ class ModalCockpit:
             raise ExternalCommandError(f"команда не исполняемая: {command[0]!r}", exit_code=126) from exc
         except OSError as exc:
             raise ExternalCommandError(f"не удалось запустить команду {command[0]!r}: {exc}", exit_code=126) from exc
-        returncode = self._wait_forwarding_signals(process)
+        returncode = wait_forwarding_signals(process)
         return 128 + abs(returncode) if returncode < 0 else returncode
 
-    @staticmethod
-    def _wait_forwarding_signals(process: subprocess.Popen[Any]) -> int:
-        """Wait for the command, delivering every stop request to it exactly once.
-
-        Ctrl-C and other signals aimed at the whole process group reach the command directly, and a
-        second copy would turn Modal's graceful shutdown into a forced one that leaves the app running.
-        A signal sent to modal-cockpit alone (a supervisor, ``kill PID``) never reaches the command, so
-        it has to be forwarded. A canary process in the same group tells the two cases apart.
-        """
-
-        try:
-            canary: subprocess.Popen[bytes] | None = subprocess.Popen(
-                [sys.executable, "-I", "-S", "-c", SIGNAL_CANARY],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-            )
-        except OSError:
-            canary = None
-        reported = bytearray()
-
-        def terminal_delivers(signum: int) -> bool:
-            if signum != signal.SIGINT:
-                return False
-            try:
-                tty = os.open(os.ctermid(), os.O_RDONLY | os.O_NOCTTY)
-            except OSError:
-                return False
-            try:
-                return os.tcgetpgrp(tty) == os.getpgrp()
-            except OSError:
-                return False
-            finally:
-                os.close(tty)
-
-        def group_received(signum: int) -> bool:
-            if canary is None or canary.stdout is None:
-                return terminal_delivers(signum)
-            deadline = time.monotonic() + 0.3
-            while signum not in reported:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or not select.select([canary.stdout], [], [], remaining)[0]:
-                    return False
-                data = os.read(canary.stdout.fileno(), 64)
-                if not data:
-                    return canary.wait() == -signum or terminal_delivers(signum)
-                reported.extend(data)
-            reported.remove(signum)
-            return True
-
-        def forward(signum: int, _frame: Any) -> None:
-            if process.poll() is None and not group_received(signum):
-                process.send_signal(signum)
-
-        previous: dict[int, Any] = {}
-        try:
-            for signum in FORWARDED_SIGNALS:
-                previous[signum] = signal.signal(signum, forward)
-        except ValueError:
-            pass
-        try:
-            return process.wait()
-        finally:
-            for signum, handler in previous.items():
-                signal.signal(signum, handler)
-            if canary is not None:
-                for stream in (canary.stdin, canary.stdout):
-                    if stream is not None:
-                        stream.close()
-                try:
-                    canary.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    canary.kill()
-                    canary.wait()
-
-    @staticmethod
-    def _redact_modal_output(text: str) -> str:
-        return re.sub(r"\b(?:ak|as)-[A-Za-z0-9_-]+\b", "[redacted]", text)
-
-    def _redact_modal_output_for_alias(self, text: str, alias: str) -> str:
-        redacted = self._redact_modal_output(text)
-        try:
-            section = self.store.load_account(alias)["section"]
-        except CockpitError:
-            section = {}
-        secrets = sorted(
-            (value for key in AUTH_CONFIG_KEYS if isinstance((value := section.get(key)), str) and len(value) >= 6),
-            key=len,
-            reverse=True,
-        )
-        for secret in secrets:
-            redacted = redacted.replace(secret, "[redacted]")
-        return redacted
-
-    def _redact_bytes_for_alias(self, data: bytes, alias: str) -> bytes:
-        return self._redact_modal_output_for_alias(data.decode("utf-8", errors="replace"), alias).encode("utf-8")
-
-    def _run_modal_streaming_redacted(self, command: list[str], env: dict[str, str], alias: str) -> int:
-        process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        assert process.stdout is not None
-        pending = b""
-        try:
-            while True:
-                chunk = process.stdout.read1(4096)
-                if not chunk:
-                    break
-                pending += chunk
-                cut = max(pending.rfind(separator) for separator in (b"\n", b"\r", b" ", b"\t"))
-                if cut < 0 and len(pending) <= 1 << 20:
-                    continue
-                cut = len(pending) if cut < 0 else cut + 1
-                emit, pending = pending[:cut], pending[cut:]
-                self._write_all(2, self._redact_bytes_for_alias(emit, alias))
-            if pending:
-                self._write_all(2, self._redact_bytes_for_alias(pending, alias))
-            return process.wait()
-        except BaseException:
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
-            raise
-        finally:
-            process.stdout.close()
-
-    @staticmethod
-    def _write_all(fd: int, data: bytes) -> None:
-        view = memoryview(data)
-        while view:
-            view = view[os.write(fd, view):]
-
-    @staticmethod
-    def _environment_args(environment: str | None) -> list[str]:
-        return ["-e", environment] if environment else []
-
-    @staticmethod
-    def _decode_modal_ls_path(value: str) -> str:
-        try:
-            return value.encode("utf-8").decode("unicode_escape")
-        except UnicodeError as exc:
-            raise ExternalCommandError("modal volume ls вернул некорректно escaped filename") from exc
-
-    @staticmethod
-    def _validate_remote_volume_path(path: str) -> None:
-        if not path or path.startswith("/") or "\x00" in path:
-            raise CockpitError(f"небезопасный путь в Modal volume: {path!r}")
-        if any(part in ("", ".", "..") for part in path.split("/")):
-            raise CockpitError(f"небезопасный или неканонический путь в Modal volume: {path!r}")
-
-    @staticmethod
-    def _filesystem_collision_flags(root: Path) -> tuple[bool, bool]:
-        case_probe = root / f".mc-case-{secrets.token_hex(4)}"
-        unicode_probe = root / f".mc-unicode-e\u0301-{secrets.token_hex(4)}"
-        try:
-            case_probe.touch()
-            unicode_probe.touch()
-            case_insensitive = (root / case_probe.name.upper()).exists()
-            unicode_normalizing = (root / unicodedata.normalize("NFC", unicode_probe.name)).exists()
-            return case_insensitive, unicode_normalizing
-        finally:
-            case_probe.unlink(missing_ok=True)
-            unicode_probe.unlink(missing_ok=True)
-
-    def inventory_volume(
-        self,
-        alias: str,
-        volume: str,
-        *,
-        environment: str | None = None,
-        collision_root: Path,
-    ) -> dict[str, tuple[str, int]]:
-        entries: dict[str, tuple[str, int]] = {}
-        collision_seen: dict[str, str] = {}
-        case_insensitive, unicode_normalizing = self._filesystem_collision_flags(collision_root)
-
-        def collision_key(path: str) -> str:
-            key = unicodedata.normalize("NFC", path) if unicode_normalizing else path
-            return key.casefold() if case_insensitive else key
-
-        queue = ["/"]
-        visited_dirs: set[str] = set()
-        while queue:
-            rows = self.list_volume_entries(alias, volume, path=queue.pop(0), environment=environment)
-            for row in rows:
-                path = self._decode_modal_ls_path(row["filename"])
-                self._validate_remote_volume_path(path)
-                entry_type = row["type"]
-                if entry_type not in ("file", "dir"):
-                    raise CockpitError(
-                        f"volume {volume!r} содержит unsupported entry {path!r} типа {entry_type!r}; "
-                        "переносятся только regular files и directories"
-                    )
-                key = collision_key(path)
-                if key in collision_seen:
-                    raise CockpitError(
-                        f"volume {volume!r} содержит имена {collision_seen[key]!r} и {path!r}, "
-                        "которые конфликтуют на локальной файловой системе"
-                    )
-                collision_seen[key] = path
-                size = row.get("size")
-                entries[path] = (entry_type, size if isinstance(size, int) and size >= 0 else 0)
-                if entry_type == "dir" and path not in visited_dirs:
-                    visited_dirs.add(path)
-                    queue.append(path)
-        return entries
-
-    @staticmethod
-    def _quote_names(names: Sequence[str], limit: int = 5) -> str:
-        return ", ".join(repr(name) for name in names[:limit])
-
-    @staticmethod
-    def _staging_file_sizes(staging: Path) -> dict[str, int]:
-        result: dict[str, int] = {}
-        for root, _dirs, files in os.walk(staging):
-            for name in files:
-                path = Path(root) / name
-                if path.is_file() and not path.is_symlink():
-                    result[path.relative_to(staging).as_posix()] = path.stat().st_size
-        return result
-
-    @staticmethod
-    def _validate_downloaded_inventory(
-        inventory: dict[str, tuple[str, int]],
-        staging: Path,
-        *,
-        volume: str,
-    ) -> None:
-        remote_files = {path: size for path, (entry_type, size) in inventory.items() if entry_type == "file"}
-        local_files = ModalCockpit._staging_file_sizes(staging)
-        missing = sorted(set(remote_files) - set(local_files))
-        unexpected = sorted(set(local_files) - set(remote_files))
-        if missing or unexpected:
-            details = []
-            if missing:
-                details.append("не скачаны: " + ModalCockpit._quote_names(missing))
-            if unexpected:
-                details.append("лишние локальные файлы: " + ModalCockpit._quote_names(unexpected))
-            raise CockpitError(f"download volume {volume!r} incomplete или несогласован: " + "; ".join(details))
-        mismatched = sorted(path for path, size in remote_files.items() if local_files[path] != size)
-        if mismatched:
-            raise CockpitError(
-                f"download volume {volume!r} incomplete: размеры не совпадают у " + ModalCockpit._quote_names(mismatched)
-            )
-
-    def _write_transfer_journal(self, staging_parent: Path, *, volume: str, phase: str) -> Path:
-        journal_dir = self.store.root / "tmp"
-        ensure_private_dir(journal_dir)
-        journal = journal_dir / f"transfer-journal-{os.getpid()}-{secrets.token_hex(6)}.json"
-        payload = {
-            "schema_version": 1,
-            "phase": phase,
-            "volume": volume,
-            "staging_parent": str(staging_parent),
-            "pid": os.getpid(),
-            "created_at": utc_now(),
-        }
-        write_text_atomic(journal, json.dumps(payload, ensure_ascii=False, indent=2) + "\n", mode=0o600)
-        return journal
-
-    @staticmethod
-    def validate_destination_volume_name(volume: str) -> str:
-        volume = validate_name(volume, label="имя destination Modal volume")
-        if len(volume) > 64 or re.fullmatch(r"[A-Za-z0-9_.-]+", volume) is None or re.fullmatch(r"ap-[A-Za-z0-9]{22}", volume):
-            raise CockpitError(
-                f"некорректное имя destination Modal volume {volume!r}: используйте до 64 символов "
-                "латиницы/цифр и '-_.'; имена формата App ID запрещены"
-            )
-        return volume
-
-    def _run_modal(
-        self,
-        alias: str,
-        args: Sequence[str],
-        *,
-        capture_output: bool = False,
-    ) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
-        self.ensure_profile_present(alias)
-        modal = shutil.which("modal")
-        if modal is None:
-            raise ExternalCommandError("Modal CLI не найден в PATH; установите modal перед transfer")
-        env = self.build_exec_environment(alias)
-        command = [modal, *args]
-        try:
-            if capture_output:
-                completed = subprocess.run(
-                    command,
-                    env=env,
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                )
-            else:
-                returncode = self._run_modal_streaming_redacted(command, env, alias)
-                completed = subprocess.CompletedProcess(command, returncode, stdout="", stderr="")
-        except OSError as exc:
-            raise ExternalCommandError(f"не удалось запустить Modal CLI {modal!r}: {exc}") from exc
-        if completed.returncode != 0:
-            operation = " ".join(args[:2]) or "command"
-            detail = ""
-            if capture_output:
-                combined = self._redact_modal_output_for_alias((completed.stderr or "") + "\n" + (completed.stdout or ""), alias).strip()
-                if combined:
-                    detail = ": " + combined[-1200:]
-            else:
-                detail = "; вывод команды показан выше"
-            raise ExternalCommandError(
-                f"modal {operation} завершился с кодом {completed.returncode} для аккаунта {alias!r}{detail}"
-            )
-        return completed
-
-    def list_volume_names(self, alias: str, *, environment: str | None = None) -> list[str]:
-        completed = self._run_modal(
-            alias,
-            ["volume", "list", "--json", *self._environment_args(environment)],
-            capture_output=True,
-        )
-        if not (completed.stdout or "").strip():
-            raise ExternalCommandError("modal volume list вернул пустой stdout")
-        try:
-            rows = json.loads(completed.stdout)
-        except json.JSONDecodeError as exc:
-            raise ExternalCommandError("modal volume list вернул некорректный JSON") from exc
-        if not isinstance(rows, list):
-            raise ExternalCommandError("modal volume list вернул неожиданный JSON-формат")
-        names: list[str] = []
-        for row in rows:
-            if not isinstance(row, dict) or not isinstance(row.get("name"), str):
-                raise ExternalCommandError("modal volume list вернул неожиданную строку JSON")
-            names.append(row["name"])
-        return sorted(names)
-
-    def list_volume_entries(
-        self,
-        alias: str,
-        volume: str,
-        *,
-        path: str = "/",
-        environment: str | None = None,
-    ) -> list[dict[str, Any]]:
-        volume = validate_name(volume, label="имя Modal volume")
-        completed = self._run_modal(
-            alias,
-            ["volume", "ls", "--json", *self._environment_args(environment), volume, path],
-            capture_output=True,
-        )
-        if not (completed.stdout or "").strip():
-            raise ExternalCommandError("modal volume ls вернул пустой stdout")
-        try:
-            rows = json.loads(completed.stdout)
-        except json.JSONDecodeError as exc:
-            raise ExternalCommandError("modal volume ls вернул некорректный JSON") from exc
-        if not isinstance(rows, list):
-            raise ExternalCommandError("modal volume ls вернул неожиданный JSON-формат")
-        for row in rows:
-            if not isinstance(row, dict) or not isinstance(row.get("filename"), str) or not isinstance(row.get("type"), str):
-                raise ExternalCommandError("modal volume ls вернул неожиданную строку JSON")
-        return rows
-
-    def preflight_volume_transfer(
-        self,
-        source_alias: str,
-        destination_alias: str,
-        volume: str,
-        *,
-        destination_volume: str,
-        force: bool,
-        source_environment: str | None,
-        destination_environment: str | None,
-    ) -> list[str]:
-        source_names = self.list_volume_names(source_alias, environment=source_environment)
-        if volume not in source_names:
-            raise CockpitError(f"volume {volume!r} не найден в аккаунте {source_alias!r}")
-        destination_names = self.list_volume_names(destination_alias, environment=destination_environment)
-        if destination_volume in destination_names and not force:
-            entries = self.list_volume_entries(
-                destination_alias,
-                destination_volume,
-                environment=destination_environment,
-            )
-            if entries:
-                raise CockpitError(
-                    f"целевой volume {destination_volume!r} уже содержит данные; "
-                    "используйте --force для merge/overwrite или выберите --dest-volume"
-                )
-        return destination_names
-
-    @staticmethod
-    def _inspect_staging_tree(staging: Path) -> tuple[list[Path], int, int]:
-        files: list[Path] = []
-        directories = 0
-        special_entries = 0
-        for root, dirnames, filenames in os.walk(staging, followlinks=False):
-            root_path = Path(root)
-            for dirname in list(dirnames):
-                mode = (root_path / dirname).lstat().st_mode
-                if stat.S_ISDIR(mode):
-                    directories += 1
-                else:
-                    special_entries += 1
-                    dirnames.remove(dirname)
-            for filename in filenames:
-                mode = (root_path / filename).lstat().st_mode
-                if stat.S_ISREG(mode):
-                    files.append(root_path / filename)
-                else:
-                    special_entries += 1
-        if special_entries:
-            raise CockpitError(
-                f"staging содержит {special_entries} symlink/special entries; transfer остановлен до upload"
-            )
-        byte_count = sum(path.stat().st_size for path in files)
-        return files, byte_count, directories
-
-    def create_volume(self, alias: str, volume: str, *, environment: str | None = None) -> None:
-        volume = validate_name(volume, label="имя Modal volume")
-        self._run_modal(alias, ["volume", "create", *self._environment_args(environment), volume], capture_output=True)
-
-    @staticmethod
-    def _sha256_file(path: Path) -> str:
-        digest = hashlib.sha256()
-        with path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(chunk)
-        return digest.hexdigest()
-
-    def _file_manifest(self, root: Path, files: Sequence[Path]) -> dict[str, tuple[int, str]]:
-        return {
-            path.relative_to(root).as_posix(): (path.stat().st_size, self._sha256_file(path))
-            for path in files
-        }
-
-    def transfer_volume(
-        self,
-        source_alias: str,
-        destination_alias: str,
-        volume: str,
-        *,
-        destination_volume: str | None = None,
-        force: bool = False,
-        staging_parent: Path | None = None,
-        source_environment: str | None = None,
-        destination_environment: str | None = None,
-        verify: bool = False,
-    ) -> dict[str, Any]:
-        self.store.ensure_layout()
-        transfer_lock = self.store.root / "modal-cockpit-transfer.lock"
-        with exclusive_lock(transfer_lock):
-            return self._transfer_volume_unlocked(
-                source_alias,
-                destination_alias,
-                volume,
-                destination_volume=destination_volume,
-                force=force,
-                staging_parent=staging_parent,
-                source_environment=source_environment,
-                destination_environment=destination_environment,
-                verify=verify,
-            )
-
-    def _transfer_volume_unlocked(
-        self,
-        source_alias: str,
-        destination_alias: str,
-        volume: str,
-        *,
-        destination_volume: str | None = None,
-        force: bool = False,
-        staging_parent: Path | None = None,
-        source_environment: str | None = None,
-        destination_environment: str | None = None,
-        verify: bool = False,
-    ) -> dict[str, Any]:
-        """Copy a whole Modal volume through local temporary staging.
-
-        This is a copy-first operation: the source volume is never deleted or mutated.
-        Only regular files are guaranteed to transfer. Empty directories, symlinks,
-        special file types and timestamps are not preserved by the Modal CLI path.
-        """
-
-        source_alias = validate_name(source_alias, label="исходный аккаунт")
-        destination_alias = validate_name(destination_alias, label="целевой аккаунт")
-        volume = validate_name(volume, label="исходный volume")
-        destination_volume = volume if destination_volume is None else validate_name(destination_volume, label="целевой volume")
-        self.validate_destination_volume_name(destination_volume)
-        if source_alias == destination_alias:
-            raise CockpitError("transfer предназначен для копирования между разными аккаунтами")
-        if volume.startswith("-") or destination_volume.startswith("-"):
-            raise CockpitError("имена volumes не должны начинаться с '-'")
-
-        destination_names = self.preflight_volume_transfer(
-            source_alias,
-            destination_alias,
-            volume,
-            destination_volume=destination_volume,
-            force=force,
-            source_environment=source_environment,
-            destination_environment=destination_environment,
-        )
-        created_volume = False
-
-        if staging_parent is None:
-            parent = self.store.root / "tmp"
-            ensure_private_dir(parent)
-        else:
-            parent = staging_parent.expanduser()
-            try:
-                parent.mkdir(parents=True, exist_ok=True)
-            except OSError as exc:
-                raise CockpitError(f"не удалось подготовить staging directory {parent}: {exc}") from exc
-            if not parent.is_dir():
-                raise CockpitError(f"staging parent не является директорией: {parent}")
-
-        transfer_journal = self._write_transfer_journal(parent, volume=volume, phase="transfer")
-        try:
-            with tempfile.TemporaryDirectory(prefix="volume-transfer-", dir=parent) as temp_dir:
-                staging = Path(temp_dir)
-                inventory = self.inventory_volume(
-                    source_alias,
-                    volume,
-                    environment=source_environment,
-                    collision_root=staging,
-                )
-                self._run_modal(
-                    source_alias,
-                    [
-                        "volume",
-                        "get",
-                        *self._environment_args(source_environment),
-                        volume,
-                        "/",
-                        str(staging),
-                    ],
-                )
-                self._validate_downloaded_inventory(inventory, staging, volume=volume)
-                files, byte_count, directories = self._inspect_staging_tree(staging)
-                source_manifest = self._file_manifest(staging, files)
-                if destination_volume not in destination_names:
-                    self.create_volume(destination_alias, destination_volume, environment=destination_environment)
-                    created_volume = True
-                if files:
-                    self._run_modal(
-                        destination_alias,
-                        [
-                            "volume",
-                            "put",
-                            *(["--force"] if force else []),
-                            *self._environment_args(destination_environment),
-                            destination_volume,
-                            str(staging),
-                            "/.",
-                        ],
-                    )
-
-            verified = False
-            if verify and files:
-                with tempfile.TemporaryDirectory(prefix="volume-verify-", dir=parent) as verify_dir:
-                    verify_staging = Path(verify_dir)
-                    self.inventory_volume(
-                        destination_alias,
-                        destination_volume,
-                        environment=destination_environment,
-                        collision_root=verify_staging,
-                    )
-                    self._run_modal(
-                        destination_alias,
-                        [
-                            "volume",
-                            "get",
-                            *self._environment_args(destination_environment),
-                            destination_volume,
-                            "/",
-                            str(verify_staging),
-                        ],
-                    )
-                    verify_files, _, _ = self._inspect_staging_tree(verify_staging)
-                    verify_manifest = self._file_manifest(verify_staging, verify_files)
-                mismatches = [
-                    relative
-                    for relative, expected in source_manifest.items()
-                    if verify_manifest.get(relative) != expected
-                ]
-                if not force:
-                    mismatches.extend(sorted(set(verify_manifest) - set(source_manifest)))
-                if mismatches:
-                    raise CockpitError(
-                        f"verification failed для {len(mismatches)} файлов ({self._quote_names(mismatches)}); "
-                        "destination не откатывался автоматически"
-                    )
-                verified = True
-            elif verify:
-                destination_inventory = self.inventory_volume(
-                    destination_alias,
-                    destination_volume,
-                    environment=destination_environment,
-                    collision_root=parent,
-                )
-                unexpected = sorted(path for path, (kind, _size) in destination_inventory.items() if kind == "file")
-                if unexpected and not force:
-                    raise CockpitError(
-                        f"verification failed: source пуст, но destination содержит файлы: {self._quote_names(unexpected)}"
-                    )
-                verified = True
-
-            return {
-                "source_account": source_alias,
-                "destination_account": destination_alias,
-                "source_volume": volume,
-                "destination_volume": destination_volume,
-                "created_volume": created_volume,
-                "files": len(files),
-                "directories": directories,
-                "bytes": byte_count,
-                "verified": verified,
-            }
-        finally:
-            transfer_journal.unlink(missing_ok=True)
-
-    def transfer_volumes(
-        self,
-        source_alias: str,
-        destination_alias: str,
-        *,
-        volumes: Sequence[str] | None = None,
-        force: bool = False,
-        staging_parent: Path | None = None,
-        source_environment: str | None = None,
-        destination_environment: str | None = None,
-        verify: bool = False,
-    ) -> list[dict[str, Any]]:
-        self.store.ensure_layout()
-        transfer_lock = self.store.root / "modal-cockpit-transfer.lock"
-        with exclusive_lock(transfer_lock):
-            return self._transfer_volumes_locked(
-                source_alias,
-                destination_alias,
-                volumes=volumes,
-                force=force,
-                staging_parent=staging_parent,
-                source_environment=source_environment,
-                destination_environment=destination_environment,
-                verify=verify,
-            )
-
-    def _transfer_volumes_locked(
-        self,
-        source_alias: str,
-        destination_alias: str,
-        *,
-        volumes: Sequence[str] | None = None,
-        force: bool = False,
-        staging_parent: Path | None = None,
-        source_environment: str | None = None,
-        destination_environment: str | None = None,
-        verify: bool = False,
-    ) -> list[dict[str, Any]]:
-        if volumes is None:
-            names = self.list_volume_names(source_alias, environment=source_environment)
-        else:
-            names = []
-            for volume in volumes:
-                volume = validate_name(volume, label="имя Modal volume")
-                if volume not in names:
-                    names.append(volume)
-        for volume in names:
-            self.validate_destination_volume_name(volume)
-            if volume.startswith("-"):
-                raise CockpitError(f"имя volume {volume!r} начинается с '-'; такой volume нельзя безопасно передать Modal CLI")
-        for volume in names:
-            self.preflight_volume_transfer(
-                source_alias,
-                destination_alias,
-                volume,
-                destination_volume=volume,
-                force=force,
-                source_environment=source_environment,
-                destination_environment=destination_environment,
-            )
-        results = []
-        for volume in names:
-            try:
-                results.append(
-                    self._transfer_volume_unlocked(
-                        source_alias,
-                        destination_alias,
-                        volume,
-                        force=force,
-                        staging_parent=staging_parent,
-                        source_environment=source_environment,
-                        destination_environment=destination_environment,
-                        verify=verify,
-                    )
-                )
-            except CockpitError as exc:
-                completed = ", ".join(item["source_volume"] for item in results) or "(none)"
-                raise CockpitError(
-                    f"перенос volume {volume!r} завершился ошибкой после {len(results)}/{len(names)} "
-                    f"успешных volumes [{completed}]: {exc}"
-                ) from exc
-        return results
 
     def login_with_modal_cli(
         self,
@@ -1357,7 +607,7 @@ class ModalCockpit:
         other = self.store.find_alias_by_profile(profile)
         if other and other != alias:
             raise StoreError(f"Modal profile {profile!r} уже привязан к аккаунту {other!r}")
-        modal = shutil.which("modal")
+        modal = ModalCli.executable()
         if modal is None:
             raise ExternalCommandError("Modal CLI не найден в PATH; установите modal или используйте add")
 
@@ -1387,16 +637,9 @@ class ModalCockpit:
             temp_config = tmp_dir / "modal.toml"
             write_text_atomic(temp_config, render_toml(doc), mode=0o600)
 
-            env = os.environ.copy()
-            for name in (*CREDENTIAL_ENV_VARS, *ISOLATION_ENV_VARS):
-                env.pop(name, None)
-            env["MODAL_PROFILE"] = profile
-            env["MODAL_CONFIG_PATH"] = str(temp_config)
-            command = [modal, "token", "new", "--no-activate"]
-            if expires_in:
-                command.extend(["--expires-in", expires_in])
+            env = isolated_environment(profile, temp_config)
             try:
-                returncode = self._run_modal_streaming_redacted(command, env, alias)
+                returncode = self.modal.token_new(modal, env, alias, expires_in=expires_in)
             except OSError as exc:
                 raise ExternalCommandError(f"не удалось запустить Modal CLI {modal!r}: {exc}") from exc
             if returncode != 0:
@@ -1418,194 +661,60 @@ class ModalCockpit:
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
+    def list_volume_names(self, alias: str, *, environment: str | None = None) -> list[str]:
+        return self.modal.list_volume_names(alias, environment=environment)
+
+    @staticmethod
+    def validate_destination_volume_name(volume: str) -> str:
+        return VolumeTransfer.validate_destination_volume_name(volume)
+
+    def transfer_volume(
+        self,
+        source_alias: str,
+        destination_alias: str,
+        volume: str,
+        *,
+        destination_volume: str | None = None,
+        force: bool = False,
+        staging_parent: Path | None = None,
+        source_environment: str | None = None,
+        destination_environment: str | None = None,
+        verify: bool = False,
+    ) -> dict[str, Any]:
+        return self.volumes.transfer_volume(
+            source_alias,
+            destination_alias,
+            volume,
+            destination_volume=destination_volume,
+            force=force,
+            staging_parent=staging_parent,
+            source_environment=source_environment,
+            destination_environment=destination_environment,
+            verify=verify,
+        )
+
+    def transfer_volumes(
+        self,
+        source_alias: str,
+        destination_alias: str,
+        *,
+        volumes: Sequence[str] | None = None,
+        force: bool = False,
+        staging_parent: Path | None = None,
+        source_environment: str | None = None,
+        destination_environment: str | None = None,
+        verify: bool = False,
+    ) -> list[dict[str, Any]]:
+        return self.volumes.transfer_volumes(
+            source_alias,
+            destination_alias,
+            volumes=volumes,
+            force=force,
+            staging_parent=staging_parent,
+            source_environment=source_environment,
+            destination_environment=destination_environment,
+            verify=verify,
+        )
+
     def doctor(self, *, fix_permissions: bool = False) -> list[dict[str, str]]:
-        checks: list[dict[str, str]] = []
-
-        def add(level: str, name: str, message: str) -> None:
-            checks.append({"level": level, "name": name, "message": message})
-
-        modal_path = shutil.which("modal")
-        if modal_path:
-            add("ok", "modal-cli", f"Modal CLI найден: {modal_path}")
-            try:
-                version_result = subprocess.run(
-                    [modal_path, "--version"],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=10,
-                    check=False,
-                )
-                match = re.search(r"(\d+)\.(\d+)\.(\d+)", version_result.stdout + version_result.stderr)
-                if match and version_result.returncode == 0:
-                    version = tuple(int(part) for part in match.groups())
-                    if version >= (1, 6, 0):
-                        add("ok", "modal-cli-version", f"Modal CLI version: {'.'.join(match.groups())}")
-                    else:
-                        add("warn", "modal-cli-version", f"Modal CLI {'.'.join(match.groups())} старше рекомендуемого 1.6.x")
-                else:
-                    add("warn", "modal-cli-version", "не удалось определить версию Modal CLI")
-            except Exception as exc:  # noqa: BLE001
-                add("warn", "modal-cli-version", f"не удалось определить версию Modal CLI: {exc}")
-        else:
-            add("warn", "modal-cli", "Modal CLI не найден в PATH; ядро переключения всё равно работает")
-
-        try:
-            cfg = self._load_config()
-            if cfg.exists:
-                add("ok", "config-readable", f"Modal config читается: {self.config_path}")
-            else:
-                add("warn", "config-missing", f"Modal config отсутствует: {self.config_path}")
-            actives = active_profiles(cfg.data)
-            if len(actives) == 1:
-                add("ok", "active-profile", f"активный профиль: {actives[0]}")
-            elif len(actives) > 1:
-                add("error", "active-profile", "активно больше одного профиля: " + ", ".join(actives))
-            elif len(cfg.data) > 1:
-                add("error", "active-profile", "профилей несколько, но ни один не активен")
-            else:
-                add("warn", "active-profile", "активный профиль явно не задан")
-        except Exception as exc:  # noqa: BLE001
-            add("error", "config-readable", str(exc))
-            cfg = None  # type: ignore[assignment]
-
-        if self.config_path.exists() and os.name == "posix":
-            mode = stat.S_IMODE(self.config_path.stat().st_mode)
-            if mode & 0o077:
-                if fix_permissions:
-                    os.chmod(self.config_path, 0o600)
-                    add("ok", "config-permissions", "права Modal config исправлены на 0600")
-                else:
-                    add("warn", "config-permissions", f"права Modal config слишком широкие: {oct(mode)}; рекомендуется 0600")
-            else:
-                add("ok", "config-permissions", "права Modal config приватные")
-
-        try:
-            self.store.ensure_layout()
-            index = self.store.load_index()
-            add("ok", "store-index", f"аккаунтов в реестре: {len(index['accounts'])}")
-            for alias in sorted(index["accounts"]):
-                try:
-                    account = self.store.load_account(alias)
-                    profile = account["modal_profile"]
-                    if cfg is not None and cfg.exists and profile not in cfg.data:
-                        add("warn", f"account:{alias}", "профиль отсутствует в Modal config, но будет восстановлен из снапшота при switch")
-                    else:
-                        add("ok", f"account:{alias}", "зашифрованный снапшот читается")
-                except Exception as exc:  # noqa: BLE001
-                    add("error", f"account:{alias}", str(exc))
-        except Exception as exc:  # noqa: BLE001
-            add("error", "store-index", str(exc))
-
-        try:
-            config_leftovers = sorted(self.config_path.parent.glob(f".{self.config_path.name}.*.tmp"))
-        except OSError:
-            config_leftovers = []
-        if config_leftovers:
-            add(
-                "warn",
-                "config-temp-files",
-                f"рядом с Modal config остались plaintext временные файлы прерванной записи: {len(config_leftovers)} "
-                f"({', '.join(path.name for path in config_leftovers[:3])}); удалите их вручную",
-            )
-        try:
-            backup_count = sum(1 for _ in self.store.backups_dir.glob("*.mcbackup"))
-        except OSError:
-            backup_count = 0
-        if backup_count:
-            add(
-                "ok",
-                "backups",
-                f"encrypted backups: {backup_count}; старые credentials в них остаются расшифровываемыми, "
-                "лишние удаляются командой `modal-cockpit backups --prune --keep N`",
-            )
-
-        tmp_dir = self.store.root / "tmp"
-        if tmp_dir.exists():
-            try:
-                stale = sorted(
-                    path.name
-                    for pattern in ("volume-transfer-*", "volume-verify-*", "login-*")
-                    for path in tmp_dir.glob(pattern)
-                )
-            except OSError as exc:
-                add("warn", "temporary-files", f"не удалось проверить temporary directories: {exc}")
-            else:
-                if stale:
-                    add(
-                        "warn",
-                        "temporary-files",
-                        f"найдены остатки plaintext temporary directories: {len(stale)}; "
-                        "проверьте и удалите их вручную",
-                    )
-                else:
-                    add("ok", "temporary-files", "остатков plaintext temporary directories нет")
-            try:
-                journals = sorted(tmp_dir.glob("transfer-journal-*.json"))
-            except OSError:
-                journals = []
-            for journal in journals:
-                try:
-                    payload = json.loads(journal.read_text(encoding="utf-8"))
-                    pid = payload.get("pid")
-                    parent = payload.get("staging_parent")
-                except (OSError, ValueError):
-                    add("warn", "transfer-journal", f"повреждённый transfer journal: {journal.name}; удалите вручную")
-                    continue
-                pid_alive = False
-                if isinstance(pid, int) and pid > 0 and os.name == "posix":
-                    try:
-                        os.kill(pid, 0)
-                        pid_alive = True
-                    except ProcessLookupError:
-                        pid_alive = False
-                    except PermissionError:
-                        pid_alive = True
-                    except OSError:
-                        pid_alive = False
-                if pid_alive:
-                    continue
-                leftovers: list[str] = []
-                if isinstance(parent, str) and Path(parent).is_dir():
-                    try:
-                        leftovers = sorted(
-                            path.name
-                            for pattern in ("volume-transfer-*", "volume-verify-*")
-                            for path in Path(parent).glob(pattern)
-                        )
-                    except OSError:
-                        pass
-                detail = f" в {parent}: {', '.join(leftovers[:5])}" if leftovers else ""
-                add(
-                    "warn",
-                    "transfer-journal",
-                    f"обнаружен прерванный transfer (journal {journal.name}){detail}; "
-                    "проверьте и удалите остатки staging и journal вручную",
-                )
-
-        if os.environ.get("MODAL_PROFILE"):
-            add(
-                "warn",
-                "env-profile",
-                f"MODAL_PROFILE={os.environ['MODAL_PROFILE']!r} переопределяет активный профиль из файла в текущем shell",
-            )
-        else:
-            add("ok", "env-profile", "MODAL_PROFILE не переопределяет активный профиль")
-
-        env_overrides = [name for name in CREDENTIAL_ENV_VARS if os.environ.get(name)]
-        if env_overrides:
-            add(
-                "warn",
-                "env-overrides",
-                "переменные окружения переопределяют профили Modal: " + ", ".join(env_overrides),
-            )
-        else:
-            add("ok", "env-overrides", "credential env overrides не установлены")
-
-        transport_env = [name for name in TRANSPORT_ENV_VARS + RUNTIME_ENV_VARS if os.environ.get(name)]
-        if transport_env:
-            add("warn", "env-transport", "установлены transport env overrides: " + ", ".join(transport_env))
-        else:
-            add("ok", "env-transport", "transport env overrides не установлены")
-        return checks
+        return run_doctor(self, fix_permissions=fix_permissions)
