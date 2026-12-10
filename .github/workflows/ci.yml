@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+  schedule:
+    # Weekly, so a new Modal CLI release that breaks the contract is noticed without a push.
+    - cron: "17 5 * * 1"
 
 permissions:
   contents: read
@@ -50,6 +54,36 @@ jobs:
         run: python -m ruff check modal_cockpit tests
       - name: Tests
         run: python -m pytest
+
+  modal-contract:
+    name: Modal CLI contract (${{ matrix.modal }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # Oldest supported release, the release used during development, and whatever is newest.
+        modal: ["modal==1.6.0", "modal==1.6.4", "modal"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install package
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e '.[dev]'
+      - name: Install Modal CLI in its own environment
+        run: |
+          python -m venv "$RUNNER_TEMP/modal"
+          "$RUNNER_TEMP/modal/bin/pip" install '${{ matrix.modal }}'
+          echo "$RUNNER_TEMP/modal/bin" >> "$GITHUB_PATH"
+      - name: Contract tests against the real Modal CLI (offline)
+        env:
+          MODAL_COCKPIT_REQUIRE_MODAL: "1"
+        run: |
+          modal --version
+          python -m pytest -m contract
 
   package-smoke:
     runs-on: ubuntu-latest
