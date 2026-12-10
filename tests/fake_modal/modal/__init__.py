@@ -118,7 +118,9 @@ class Client:
     def from_credentials(cls, token_id: str, token_secret: str) -> Client:
         profile = _load().get("tokens", {}).get(token_id)
         if profile is None or not token_secret:
-            raise PermissionError("fake modal: unknown token")
+            # Like a real client error, this names the credentials it was given.
+            print(f"fake modal: rejected {token_id} {token_secret}", file=sys.stderr, flush=True)
+            raise PermissionError(f"fake modal: unknown token {token_id} {token_secret}")
         _log("client_from_credentials", for_profile=profile)
         return cls(profile)
 
@@ -238,7 +240,7 @@ class Volume:
         return data
 
     def read_file(self, path: str):
-        _log("read_file", volume=self.name, path=path, environment=self.environment_name)
+        _log("read_file", account=self.profile, volume=self.name, path=path, environment=self.environment_name)
         data = self._read(path)
         for start in range(0, len(data), 7):
             yield data[start : start + 7]

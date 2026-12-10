@@ -26,8 +26,18 @@ The tool is designed to avoid printing secrets, use restrictive permissions,
 serialize writes, create encrypted backups, and write configuration files
 atomically.
 
-Volume transfer writes copied data to a temporary plaintext local staging
-directory. The directory is removed after a normal exit, but plaintext remnants
-can remain after SIGKILL, power loss or forced termination. Choose `--staging-dir`
-carefully and remove stale `volume-transfer-*`/`volume-verify-*` directories if
-a transfer is interrupted.
+Volume transfer stages one portion of the copied data at a time in a temporary
+plaintext local directory. The directory is removed after a normal exit and on
+Ctrl-C, SIGTERM and SIGHUP, but plaintext remnants can remain after SIGKILL or a
+power loss. Choose `--staging-dir` carefully and remove stale `volume-transfer-*`
+directories if `doctor` reports them.
+
+`transfer --remote` copies inside Modal instead. For that it sends the token of the
+source account to Modal as a secret of a temporary app in the destination account;
+whoever can manage the destination workspace can read it while the app exists. It
+is never the default: use it between accounts you own and replace the source token
+afterwards if the destination workspace is shared.
+
+The record of copied files (`~/.modal-cockpit/transfers/`) holds file paths, sizes
+and SHA-256 hashes of your volumes. It is encrypted with the local key like the
+account snapshots.

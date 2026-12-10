@@ -98,14 +98,12 @@ def until_done(futures, counter: list):
             future.result()
 
 
-def hash_remote(volume, path: str, counter: list | None = None) -> tuple[int, str]:
+def hash_remote(volume, path: str) -> tuple[int, str]:
     digest = hashlib.sha256()
     size = 0
     for chunk in volume.read_file(path):
         digest.update(chunk)
         size += len(chunk)
-        if counter is not None:
-            counter[0] += len(chunk)
     return size, digest.hexdigest()
 
 
@@ -158,7 +156,7 @@ def copy_files(job: dict):
         # Read the new file back through the Modal API, which serves what was committed.
         result = results[index]
         if result["verified"] is None:
-            read_back = hash_remote(destination, files[index]["path"], copied)
+            read_back = hash_remote(destination, files[index]["path"])
             result["verified"] = read_back == (result["size"], result["sha256"])
 
     with ThreadPoolExecutor(max_workers=int(job.get("concurrency") or 16)) as pool:

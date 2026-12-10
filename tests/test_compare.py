@@ -107,6 +107,18 @@ def test_a_complete_destination_is_ready(accounts, fake_modal, capsys):
     assert "new has everything old has" in capsys.readouterr().out
 
 
+def test_a_volume_that_only_differs_in_one_file_size_is_not_ready(accounts, fake_modal, capsys):
+    cli = {"environment": [{"name": "main"}]}
+    fake_modal.write(state(cli, cli, {"data": {"a": "1", "b": "22"}}, {"data": {"a": "1", "b": "truncated"}}))
+
+    report = accounts.compare("old", "new")
+
+    assert report["volumes"]["different"] == [{"name": "data", "missing_files": 0, "different_files": 1}]
+    assert report["volumes"]["same"] == [] and report["ready"] is False
+    assert main(run(accounts)) == 1
+    assert "incomplete in new: data (2 files, 3 B); 0 files missing, 1 files of another size" in capsys.readouterr().out
+
+
 def test_environments_are_passed_to_modal(accounts, fake_modal):
     fake_modal.write(
         state(

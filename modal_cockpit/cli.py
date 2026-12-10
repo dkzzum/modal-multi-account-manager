@@ -327,6 +327,8 @@ def cmd_transfer(args: argparse.Namespace) -> int:
         )
     total_files = sum(item["files"] for item in results)
     total_bytes = sum(item["bytes"] for item in results)
+    # A dry run ends with 2 when the real run would be refused for lack of --force.
+    blocked = args.dry_run and not args.force and any(item["needs_force"] for item in results)
     if args.json:
         print_json(
             {
@@ -339,7 +341,7 @@ def cmd_transfer(args: argparse.Namespace) -> int:
                 "total_bytes": total_bytes,
             }
         )
-        return 0
+        return 2 if blocked else 0
     if not results:
         print(tr("no volumes found in source account"))
         return 0
@@ -347,7 +349,7 @@ def cmd_transfer(args: argparse.Namespace) -> int:
         for item in results:
             print_plan(item)
         print(tr("dry run: nothing was changed"))
-        return 2 if any(item["needs_force"] and not args.force for item in results) else 0
+        return 2 if blocked else 0
     for item in results:
         created = tr(", created destination volume") if item["created_volume"] else ""
         verified = tr(", verified") if item.get("verified") else ""

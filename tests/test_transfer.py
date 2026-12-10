@@ -207,7 +207,7 @@ def test_custom_staging_directory_is_used_and_left_empty(cockpit, fake_modal, tm
 
 def test_staging_holds_one_portion_at_a_time(cockpit, fake_modal, monkeypatch):
     seed(cockpit)
-    source = {f"file-{index:02d}": "x" * 10 for index in range(12)}
+    source = {f"file-{index:02d}": "x" * 10 for index in range(11)}
     fake_modal.write(volumes(alpha={"data": source}))
     cockpit.volumes.local_batch_bytes = 30
     staged_sizes: list[int] = []
@@ -224,7 +224,7 @@ def test_staging_holds_one_portion_at_a_time(cockpit, fake_modal, monkeypatch):
     cockpit.transfer_volume("alpha", "beta", "data")
 
     assert plan["staging_bytes"] == 30
-    assert staged_sizes == [30, 30, 30, 30]
+    assert staged_sizes == [30, 30, 30, 20], "each portion is deleted before the next one is downloaded"
     assert fake_modal.volumes("beta") == {"data": source}
 
 
@@ -373,6 +373,23 @@ def test_files_that_appear_in_the_destination_during_a_verified_copy_are_reporte
 
     with pytest.raises(CockpitError, match="not in the source: 'intruder.txt'"):
         cockpit.transfer_volume("alpha", "beta", "data", verify=True)
+
+
+def test_a_file_that_appears_in_the_destination_mid_copy_is_not_overwritten(cockpit, fake_modal, monkeypatch):
+    seed(cockpit)
+    fake_modal.write(volumes(alpha={"data": {"a.txt": "alpha"}}))
+    download = cockpit.sdk.download
+
+    def download_while_someone_else_writes(alias, volume, files, **options):
+        result = download(alias, volume, files, **options)
+        fake_modal.set_file("beta", "data", "a.txt", "written by someone else")
+        return result
+
+    monkeypatch.setattr(cockpit.sdk, "download", download_while_someone_else_writes)
+
+    with pytest.raises(ExternalCommandError, match="destination files exist"):
+        cockpit.transfer_volume("alpha", "beta", "data")
+    assert fake_modal.volumes("beta")["data"] == {"a.txt": "written by someone else"}
 
 
 def test_destination_must_hold_every_file_when_the_copy_ends(cockpit, fake_modal, monkeypatch):
@@ -616,6 +633,34 @@ def test_remote_copy_continues_after_a_failed_batch(cockpit, fake_modal):
     assert (result["copied_files"], result["skipped_files"]) == (3, 2)
 
 
+def test_remote_copy_rejects_a_source_file_that_does_not_match_the_listing(cockpit, fake_modal):
+    seed(cockpit)
+    state = volumes(alpha={"data": {"a.txt": "alpha"}})
+    state["corrupt_downloads"] = {"alpha:data": True}
+    fake_modal.write(state)
+
+    with pytest.raises(CockpitError, match="download of volume 'data' is incomplete: sizes differ for 'a.txt'"):
+        cockpit.transfer_volume("alpha", "beta", "data", remote=True)
+
+    fake_modal.change(corrupt_downloads={})
+    assert cockpit.transfer_volume("alpha", "beta", "data", remote=True)["copied_files"] == 1
+    assert fake_modal.volumes("beta") == {"data": {"a.txt": "alpha"}}
+
+
+def test_remote_verification_reads_back_files_copied_by_an_unverified_run(cockpit, fake_modal):
+    seed(cockpit)
+    fake_modal.write(volumes(alpha={"data": dict(FILES)}))
+    cockpit.transfer_volume("alpha", "beta", "data", remote=True)
+    fake_modal.set_file("beta", "data", "a.txt", "ALPHA")  # same size, different content
+    fake_modal.clear_log()
+
+    result = cockpit.transfer_volume("alpha", "beta", "data", remote=True, verify=True)
+
+    assert fake_modal.volumes("beta") == {"data": FILES}
+    assert result["verified"] is True
+    assert paths(record for record in fake_modal.log("read_file") if record["account"] == "alpha") == ["a.txt"]
+
+
 def test_remote_copy_never_shows_the_source_token(cockpit, fake_modal, capfd):
     cockpit.add_token_account("alpha", profile=None, token_id="ak-alpha", token_secret="source-secret-value", activate=True)
     cockpit.add_token_account("beta", profile=None, token_id="ak-beta", token_secret="as-beta")
@@ -627,7 +672,7 @@ def test_remote_copy_never_shows_the_source_token(cockpit, fake_modal, capfd):
         cockpit.transfer_volume("alpha", "beta", "data", remote=True)
 
     captured = capfd.readouterr()
-    assert "unknown token" in str(error.value)
+    assert "unknown token" in str(error.value) and "fake modal: rejected" in captured.err
     assert "source-secret-value" not in captured.out + captured.err + str(error.value)
     assert "source-secret-value" not in fake_modal.log_path.read_text(encoding="utf-8")
 
@@ -673,6 +718,8 @@ def test_helper_restores_a_missing_profile_and_hides_credentials_it_prints(cockp
         ("import sys; sys.exit(3)", "exited with code 3 without a result"),
         ("import json; print(json.dumps({'type': 'result', 'data': {'entries': 5}}))", "malformed output"),
         ("import json; print(json.dumps({'type': 'result', 'data': {'volumes': 'x'}}))", "malformed output"),
+        ("import json, sys; print(json.dumps({'type': 'result', 'data': {'entries': 0}})); sys.exit(3)", "exited with code 3"),
+        ("import json; print(json.dumps({'type': 'result', 'data': 'not a dict'}))", "without a result"),
     ],
 )
 def test_broken_helper_output_fails_closed(cockpit, fake_modal, tmp_path: Path, monkeypatch, script, message):
@@ -685,6 +732,19 @@ def test_broken_helper_output_fails_closed(cockpit, fake_modal, tmp_path: Path, 
 
     with pytest.raises(ExternalCommandError, match=message):
         cockpit.sdk.inventory("alpha", "data") if "entries" in script or "volumes" not in script else cockpit.sdk.list_volume_names("alpha")
+
+
+def test_a_helper_that_skips_a_file_is_not_trusted(cockpit, fake_modal, tmp_path: Path, monkeypatch):
+    seed(cockpit)
+    launcher = tmp_path / "python"
+    script = "import json; print(json.dumps({'type': 'result', 'data': {'files': 2}}))"
+    launcher.write_text(f"#!/bin/sh\nexec {sys.executable} -c \"{script}\"\n", encoding="utf-8")
+    launcher.chmod(0o755)
+    monkeypatch.setenv("MODAL_COCKPIT_MODAL_PYTHON", str(launcher))
+    cockpit.sdk._python = None
+
+    with pytest.raises(ExternalCommandError, match="malformed output during hash"):
+        cockpit.sdk.hash("alpha", "data", ["a.txt", "b.txt"])
 
 
 def test_interpreter_is_read_from_the_modal_console_script(tmp_path: Path):
@@ -785,6 +845,10 @@ def test_cli_dry_run_needs_no_confirmation_and_says_when_force_is_required(cockp
     assert "to copy:        1 files, 1 B" in clean and "the volume will be created" in clean
     assert "dry run: nothing was changed" in clean
 
+    assert main(cli(cockpit, "transfer", "alpha", "beta", "data", "--dry-run", "--json")) == 2
+    assert json.loads(capsys.readouterr().out)["volumes"][0]["needs_force"] is True
+    assert main(cli(cockpit, "transfer", "alpha", "beta", "data", "--dry-run", "--force")) == 0
+    capsys.readouterr()
     assert main(cli(cockpit, "transfer", "alpha", "beta", "data", "--dry-run", "--remote")) == 2
     blocked = capsys.readouterr().out
     assert "plan: data -> data (inside Modal)" in blocked

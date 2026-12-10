@@ -110,64 +110,72 @@ agent workflows.
 
 ## Volume transfer safety
 
-`modal-cockpit transfer` copies Modal Volume data between accounts through local
-temporary staging. It is potentially expensive, slow and destructive to the
-destination when overwrite is enabled. Treat it as a production data migration,
-not as a routine test command.
+`modal-cockpit transfer` copies Modal Volume data between accounts. It can be slow,
+it can cost money, and with `--force` it overwrites destination files. Treat it as a
+production data migration, not as a routine test command.
+
+Look before you copy. These commands read both accounts and change nothing:
+
+```bash
+modal-cockpit compare SOURCE DESTINATION --json
+modal-cockpit transfer SOURCE DESTINATION VOLUME --dry-run --json
+```
 
 Before running a transfer, all of the following must be explicit in the current
 user request or confirmation:
 
 1. source account alias;
 2. destination account alias;
-3. volume name, or explicit approval for `--all-volumes`;
+3. volume names, or explicit approval for `--all-volumes`;
 4. destination volume name if it differs;
 5. whether overwrite/merge with `--force` is allowed;
-6. confirmation that network transfer, local disk use and possible Modal costs
-   are acceptable.
+6. whether to copy through this computer (the default) or inside Modal with
+   `--remote`;
+7. confirmation that the traffic, local disk use and Modal costs are acceptable.
 
-Default to verification and a non-colliding destination name when possible:
-
-```bash
-modal-cockpit transfer SOURCE DESTINATION VOLUME \
-  --dest-volume rescued-VOLUME \
-  --verify \
-  --yes
-```
-
-Use `--all-volumes` only when the user explicitly asks to copy every volume:
+Default to verification:
 
 ```bash
-modal-cockpit transfer SOURCE DESTINATION --all-volumes --verify --yes
+modal-cockpit transfer SOURCE DESTINATION VOLUME --verify --yes
+modal-cockpit transfer SOURCE DESTINATION VOLUME_A VOLUME_B --verify --yes
 ```
 
-Do not use `--force` unless the user explicitly authorizes overwriting or
-merging destination files in the current conversation. If a transfer fails
-because the destination is non-empty, do not retry with `--force` on your own;
-report the collision and ask what to do.
+Use `--all-volumes` only when the user explicitly asks to copy every volume.
 
-A transfer is copy-first, not mirror and not deletion:
+Use `--remote` only when the user asks for it in the current conversation. It sends
+the token of the source account to Modal as a secret of a temporary app in the
+destination account. Never choose it on your own to make a transfer faster.
+
+Do not use `--force` or `--no-resume` unless the user explicitly authorizes
+overwriting or merging destination files in the current conversation. If a transfer
+stops because the destination has data that modal-cockpit did not copy, do not retry
+with `--force` on your own; report it and ask what to do.
+
+If a transfer is interrupted or fails, run the same command again: it continues
+where it stopped and needs no `--force`. Do not delete the destination volume or the
+files in `~/.modal-cockpit/transfers` to "start clean".
+
+A transfer copies, it does not mirror or delete:
 
 - source volumes are never modified or deleted by the command;
 - destination-only files remain after a `--force` merge;
-- an interrupted upload can leave a partial destination volume;
-- `--verify` compares copied files by re-downloading the destination, but it
-  does not independently prove the original source download and does not roll
-  back failures;
-- modal-cockpit inventories the volume recursively before download and refuses
-  symlinks, FIFOs, sockets, unsafe path components and local filename collisions;
-  only regular files and directories are accepted;
-- empty directories, timestamps and executable bits are not guaranteed to be
-  preserved;
-- inventory is not a snapshot: writers must be stopped because entries can still
-  change between inventory, download, upload and verification.
+- an interrupted copy leaves a partial destination volume, which the next run
+  completes;
+- `--verify` reads copied files back from the destination and compares SHA-256; a
+  failed verification is repaired by running the command again, nothing is rolled
+  back;
+- symlinks, FIFOs, sockets and unsafe paths stop the transfer before anything is
+  copied; only regular files and directories are accepted;
+- timestamps and permission bits are not preserved; empty directories are recreated
+  only by `--remote`;
+- a live volume is not copied as a snapshot: writers must be stopped first.
 
-Never delete the source volume or otherwise "clean up" the source account after
-a transfer. Even after successful verification, deletion is a separate
-destructive operation requiring explicit user approval.
+Never delete the source volume or otherwise "clean up" the source account after a
+transfer. Even after successful verification, deletion is a separate destructive
+operation requiring explicit user approval.
 
-Large volumes temporarily consume local disk space. If the user expects a large
-transfer, ask where temporary staging should live or use a user-approved path:
+Without `--remote`, up to 1 GiB (or one larger file) is staged on local disk at a
+time. If that does not fit, ask where temporary staging should live:
 
 ```bash
 modal-cockpit transfer SOURCE DESTINATION VOLUME \
@@ -175,6 +183,10 @@ modal-cockpit transfer SOURCE DESTINATION VOLUME \
   --verify \
   --yes
 ```
+
+Volumes are not the whole account. After a transfer, `modal-cockpit compare SOURCE
+DESTINATION` shows the secrets, deployed apps and environments the destination still
+lacks. Secret values cannot be read from Modal: ask the user for them, never guess.
 
 ## Account setup and authentication
 

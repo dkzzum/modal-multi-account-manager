@@ -169,42 +169,78 @@ unset MODAL_PROFILE
 
 ## Copying volumes between accounts
 
-`transfer` copies a whole Modal Volume from one managed account to another through local temporary staging. It is intended for account migration and emergency evacuation of data, for example when a source account is running out of credits.
+`transfer` copies Modal Volumes from one managed account to another. It is meant for moving to another account, for example when the source account is running out of credits. The source is never modified or deleted.
 
-Copy one volume:
-
-```bash
-modal-cockpit transfer personal work my-volume --yes
-```
-
-Copy every volume visible in the source account:
+First see what would happen. This reads both accounts, changes nothing, and exits with `2` if the real run would be refused without `--force`:
 
 ```bash
-modal-cockpit transfer personal work --all-volumes --yes
+modal-cockpit transfer personal work my-volume --dry-run
 ```
 
-Useful options:
+Copy one volume, several, or all of them:
+
+```bash
+modal-cockpit transfer personal work my-volume --verify --yes
+modal-cockpit transfer personal work datasets checkpoints --verify --yes
+modal-cockpit transfer personal work --all-volumes --verify --yes
+```
+
+A transfer can be interrupted and started again with the same command. modal-cockpit records what it has copied, so the next run copies only what is missing. A later run, after the source has changed, copies only new and changed files. Neither needs `--force`.
+
+### Two ways to copy
+
+By default the data goes **through this computer**, a portion at a time: up to 1 GiB (or one larger file) is downloaded to a private temporary directory, uploaded to the destination and deleted. Tokens never leave this computer. The speed is that of your connection: every byte is downloaded and uploaded, and with `--verify` read back once more.
+
+`--remote` copies **inside Modal**:
+
+```bash
+modal-cockpit transfer personal work my-volume --remote --verify --yes
+```
+
+A function started in the destination account reads the source volume and writes into the destination volume, so no volume data passes through this computer and no local disk space is needed. In one measured migration a 9.4 GiB volume of 2,470 files was copied and verified in under five minutes. The price:
+
+- the token of the source account is sent to Modal as a secret of a temporary app in the destination account. Use `--remote` between accounts you own, and create a new source token afterwards (`modal-cockpit login <alias>`) if anyone else can manage the destination workspace;
+- the function uses a few CPU-minutes of the destination account;
+- the source account must use a token, not OAuth.
+
+### Other options
 
 ```bash
 modal-cockpit transfer personal work my-volume --dest-volume rescued-volume --yes
 modal-cockpit transfer personal work my-volume --staging-dir /path/to/large/disk --yes
 modal-cockpit transfer personal work my-volume --source-env main --dest-env main --yes
-modal-cockpit transfer personal work my-volume --verify --yes
+modal-cockpit transfer personal work my-volume --force --yes       # merge into a volume that already has other data
+modal-cockpit transfer personal work my-volume --no-resume --force --yes   # forget earlier runs and copy everything again
+modal-cockpit transfer personal work my-volume --dry-run --json
 ```
 
-Important behavior and limitations:
+### What to know
 
-- this is copy-first: source volumes are never modified or deleted;
-- the destination volume is created automatically if it does not exist;
-- without `--force`, a non-empty destination volume aborts during preflight before any download; `--force` means merge/overwrite, not mirror — extra destination files remain;
-- all data is temporarily written to local disk, so enough free space is required. Use `--staging-dir` to choose a larger disk;
-- temporary data is deleted after a normal exit, but it is plaintext while the transfer is running and can remain after SIGKILL/power loss;
-- before download the source volume is recursively inventoried. Symlinks, FIFOs, sockets, absolute/`..` path components and filename collisions on the local filesystem abort the transfer before download. After download, missing files and size mismatches are checked before any destination upload. Empty directories, timestamps and executable bits are not guaranteed to be preserved;
-- copying a live volume is not snapshot-consistent; stop writers first. Inventory reduces silent-omission and unsafe-path risk but cannot eliminate races with concurrent writers. A failed upload can leave a partial destination volume;
-- `--verify` re-downloads the destination and compares SHA-256 for copied files. Without `--force` it also fails if the destination contains files that were not in the source; for an empty source it checks that the destination has no files. It validates the upload side, but cannot independently prove that Modal's original source download was correct; it increases bandwidth/time and does not roll back a failed copy;
-- transfer cannot bypass Modal billing or access restrictions: the source account must still be able to read the volume;
-- volume metadata/backend version is not copied; auto-created volumes use Modal defaults. Tested against Modal CLI 1.6.0, 1.6.4 and 1.7.0;
-- legacy `modal.NetworkFileSystem` objects are not supported by this command.
+- The destination volume is created if it does not exist, with the same VolumeFS version as the source.
+- Without `--force` the destination must be empty or hold only files that modal-cockpit copied there. `--force` overwrites files at the same paths and keeps every other destination file: it merges, it does not mirror.
+- The record of copied files is kept encrypted in `~/.modal-cockpit/transfers/`, one file per destination volume. A file counts as copied while the destination still has it with the recorded size and the source file has not changed. A destination file whose size changed is not overwritten without `--force`; an edit that keeps the size cannot be noticed, so do not edit copied files in the destination until the migration is finished. `--no-resume` ignores the record.
+- `--verify` reads every copied file back from the destination and compares its SHA-256 with what was read from the source. Files verified by an earlier run are not read again. A failed verification is repaired by running the command again; nothing is rolled back.
+- When the copy ends, the destination is listed once more: a missing file or a wrong size is an error even without `--verify`.
+- Only regular files and directories are copied. Symlinks, FIFOs, sockets and unsafe paths (absolute, `..`) stop the transfer before anything is copied. Timestamps and permission bits are not preserved. Empty directories are recreated only by `--remote`.
+- A live volume is not copied as a snapshot. Stop the programs that write to it first.
+- Local staging holds plaintext while a portion is being copied. It is removed on exit, Ctrl-C, `SIGTERM` and `SIGHUP`; after `SIGKILL` or a power loss `doctor` reports what is left. Free disk space is checked before the copy starts.
+- `transfer` and `compare` need the Modal CLI: they run small helper scripts with its Python interpreter, which is read from the `modal` executable. Set `MODAL_COCKPIT_MODAL_PYTHON` to another Python that can import `modal` if it cannot be found. Tested against Modal 1.6.0, 1.6.4 and 1.7.0.
+- The source account must still be able to read the volume: transfer cannot bypass Modal billing or access restrictions. Legacy `modal.NetworkFileSystem` objects are not supported.
+
+## What else the old account has
+
+Volumes are not everything an account holds. `compare` lists what the source account has and the destination lacks:
+
+```bash
+modal-cockpit compare personal work
+```
+
+It compares volumes (file by file, by path and size), secrets, deployed apps and environments, changes nothing, and exits with `1` while something is missing (`--json` for scripts). Modal does not reveal secret values, so secrets have to be created again by hand, and apps have to be deployed from their source code:
+
+```bash
+modal-cockpit exec work -- modal secret create my-secret KEY=value
+modal-cockpit exec work -- modal deploy app.py
+```
 
 ## Platform support
 
@@ -311,7 +347,8 @@ export MODAL_COCKPIT_LANG=ru        # every command in this shell
 | `current` | show the active profile, including `MODAL_PROFILE` override |
 | `exec <alias> -- cmd ...` | run one command as an account without global switching |
 | `env <alias>` | print shell commands for `eval` |
-| `transfer` | copy one or all Modal Volumes between accounts through local staging |
+| `transfer` | copy Modal Volumes to another account, through this computer or inside Modal; resumable |
+| `compare` | show the volumes, secrets, deployed apps and environments the destination account lacks |
 | `backup` / `backups` / `restore` | manage encrypted whole-config backups |
 | `remove` | remove an account snapshot; optionally remove an inactive profile |
 | `doctor` | validate configuration, store, permissions, and env overrides |
@@ -335,6 +372,7 @@ Default store layout:
 ~/.modal-cockpit/
 ├── accounts/              # encrypted profile snapshots
 ├── backups/               # encrypted whole-config backups
+├── transfers/             # encrypted records of copied volume files, for resuming
 ├── accounts-index.json    # metadata only, no token values
 ├── encryption.key         # local AES key, mode 0600
 └── modal-cockpit.lock
@@ -350,8 +388,7 @@ Important limitations:
 - shell history and process listings can expose secrets if they are passed directly as command-line arguments;
 - the lock serializes `modal-cockpit` operations, but cannot prevent Modal CLI or another process from writing the file. The additional external-change check exists for that reason;
 - a profile written with dotted keys (`name.token_id = ...`) or split tables can be activated, but its section cannot be rewritten (restore from snapshot, `add`, `login`, `--force-snapshot`): the command stops with a clear error and changes nothing;
-- on `SIGTERM`/`SIGHUP`/Ctrl-C `transfer` stops Modal CLI and removes plaintext staging; after `SIGKILL` or a power loss `doctor` reports the leftovers;
-- volume inventory calls Modal CLI once per directory (about 2 seconds per call), so volumes with thousands of directories take a long time to transfer.
+- on `SIGTERM`/`SIGHUP`/Ctrl-C `transfer` stops its helper process and removes plaintext staging; after `SIGKILL` or a power loss `doctor` reports the leftovers.
 
 ## Development
 
@@ -370,7 +407,9 @@ Code layout:
 |---|---|
 | `core.py` | accounts, Modal config, switch, sync, backups and restore |
 | `modal_cli.py` | every call to the Modal CLI and every assumption about its commands and output |
-| `transfer.py` | volume inventory, staging, copy and verification |
+| `transfer.py` | transfer plan, resume state, local and remote copy, verification |
+| `modal_sdk.py`, `sdk/` | helper scripts that use the Modal Python SDK, run by the Modal CLI's own interpreter |
+| `compare.py` | what one account has that another lacks |
 | `doctor.py` | diagnostics |
 | `isolation.py`, `signals.py` | environment of child processes, signal delivery for `exec` |
 | `store.py`, `crypto.py`, `atomic.py`, `toml_config.py` | encrypted store, atomic writes, TOML editing |
@@ -380,8 +419,8 @@ A message is written in English as `tr("...")`. `tests/test_i18n.py` fails until
 
 Two more test groups check the real Modal CLI:
 
-- `pytest -m contract` runs the installed `modal` against a temporary config, offline. It checks the config format, the meaning of `active`, the environment variables that select or override an account, and the commands and flags used by `transfer` and `login`. It is skipped when `modal` is not installed. CI runs it against Modal 1.6.0, 1.6.4 and the newest release, on every push and weekly.
-- `MODAL_COCKPIT_LIVE_SOURCE=<alias> MODAL_COCKPIT_LIVE_DEST=<alias> pytest -m live` runs on two real managed accounts in different workspaces. It creates a volume named `mc-live-<random>`, copies it with verification, checks the copy independently, runs a small Modal function in the destination account that reads the files, and deletes the volumes. It does not change the active account and is never run in CI.
+- `pytest -m contract` runs the installed `modal` against a temporary config, offline. It checks the config format, the meaning of `active`, the environment variables that select or override an account, the commands and flags modal-cockpit uses, and the parts of the Python SDK the transfer helpers call. It is skipped when `modal` is not installed. CI runs it against Modal 1.6.0, 1.6.4 and the newest release, on every push and weekly.
+- `MODAL_COCKPIT_LIVE_SOURCE=<alias> MODAL_COCKPIT_LIVE_DEST=<alias> pytest -m live` runs on two real managed accounts in different workspaces. It creates volumes named `mc-live-<random>`, copies them both through this computer (with a simulated interruption) and inside Modal, checks the copies independently, runs a small Modal function in the destination account that reads the files, and deletes the volumes and their transfer state. It does not change the active account and is never run in CI.
 
 ## License
 
