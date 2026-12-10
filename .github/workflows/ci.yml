@@ -77,7 +77,10 @@ jobs:
         run: |
           python -m venv "$RUNNER_TEMP/modal"
           "$RUNNER_TEMP/modal/bin/pip" install '${{ matrix.modal }}'
-          echo "$RUNNER_TEMP/modal/bin" >> "$GITHUB_PATH"
+          # Only `modal` goes on PATH: the environment's own `python` must not shadow the one that has pytest.
+          mkdir "$RUNNER_TEMP/modal-bin"
+          ln -s "$RUNNER_TEMP/modal/bin/modal" "$RUNNER_TEMP/modal-bin/modal"
+          echo "$RUNNER_TEMP/modal-bin" >> "$GITHUB_PATH"
       - name: Contract tests against the real Modal CLI (offline)
         env:
           MODAL_COCKPIT_REQUIRE_MODAL: "1"
