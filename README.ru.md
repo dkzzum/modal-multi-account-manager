@@ -196,7 +196,7 @@ modal-cockpit transfer personal work my-volume --verify --yes
 - копирование живого volume не является snapshot-consistent; сначала остановите писателей. Inventory снижает риск silent omission и unsafe paths, но не устраняет race с concurrent writers. При ошибке upload целевой volume может остаться частично скопированным;
 - `--verify` повторно скачивает destination и сравнивает SHA-256 скопированных файлов. Без `--force` проверка также падает, если в destination есть файлы, которых не было в source; для пустого source проверяется, что в destination нет файлов. Это проверяет upload-сторону, но не может независимо доказать корректность исходного download Modal CLI; проверка увеличивает bandwidth/время и не откатывает failed copy;
 - transfer не обходит биллинговые или access restrictions Modal: исходный аккаунт всё ещё должен иметь возможность читать volume;
-- metadata/backend version volume не копируются; автоматически созданные volumes используют настройки Modal по умолчанию. Проверено с Modal CLI 1.6.4;
+- metadata/backend version volume не копируются; автоматически созданные volumes используют настройки Modal по умолчанию. Проверено с Modal CLI 1.6.0, 1.6.4 и 1.7.0;
 - legacy `modal.NetworkFileSystem` этой командой не поддерживается.
 
 ## Поддерживаемые платформы
@@ -279,6 +279,17 @@ modal-cockpit doctor --fix-permissions
 - `MODAL_PROFILE` и credential env overrides;
 - stale plaintext temporary directories после прерванных transfer/login. Они показываются в диагностике, но автоматически не удаляются.
 
+## Язык сообщений
+
+По умолчанию сообщения на английском. Доступен русский:
+
+```bash
+modal-cockpit --lang ru doctor      # одна команда
+export MODAL_COCKPIT_LANG=ru        # все команды в этом shell
+```
+
+`--lang` указывается перед именем команды и имеет приоритет над `MODAL_COCKPIT_LANG`. От языка зависят сообщения, `--help` и текст `message` в `doctor --json`. Ключи JSON, имена проверок, вывод `env` и коды возврата не меняются, поэтому скриптам стоит опираться на них, а не на текст сообщений. Строки usage и ошибки разбора аргументов, которые печатает сам парсер, остаются на английском.
+
 ## Команды
 
 | Команда | Назначение |
@@ -344,6 +355,25 @@ python3 -m venv .venv
 ```
 
 Тесты не используют реальный `~/.modal.toml` и реальные токены. Интеграция `login` проверяется через fake `modal` executable.
+
+Устройство кода:
+
+| Модуль | За что отвечает |
+|---|---|
+| `core.py` | аккаунты, Modal config, switch, sync, backups и restore |
+| `modal_cli.py` | все вызовы Modal CLI и все предположения о его командах и выводе |
+| `transfer.py` | инвентаризация volume, staging, копирование и проверка |
+| `doctor.py` | диагностика |
+| `isolation.py`, `signals.py` | окружение дочерних процессов, доставка сигналов в `exec` |
+| `store.py`, `crypto.py`, `atomic.py`, `toml_config.py` | зашифрованное хранилище, атомарная запись, правка TOML |
+| `i18n.py`, `messages_ru.py` | язык сообщений |
+
+Сообщение пишется в коде на английском как `tr("...")`. Тест `tests/test_i18n.py` падает, пока в `messages_ru.py` не добавлен русский текст.
+
+Ещё две группы тестов проверяют настоящий Modal CLI:
+
+- `pytest -m contract` запускает установленный `modal` на временном конфиге, без сети. Проверяются формат конфига, смысл `active`, переменные окружения, которые выбирают или подменяют аккаунт, а также команды и флаги, нужные для `transfer` и `login`. Без установленного `modal` группа пропускается. CI запускает её на Modal 1.6.0, 1.6.4 и самой новой версии при каждом push и раз в неделю.
+- `MODAL_COCKPIT_LIVE_SOURCE=<alias> MODAL_COCKPIT_LIVE_DEST=<alias> pytest -m live` работает на двух настоящих управляемых аккаунтах из разных workspaces. Тест создаёт volume `mc-live-<random>`, копирует его с проверкой, независимо сверяет копию, запускает в целевом аккаунте небольшую функцию Modal, которая читает файлы, и удаляет volumes. Активный аккаунт не меняется, в CI эта группа не запускается.
 
 ## Лицензия
 

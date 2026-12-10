@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "modal-cockpit"
-version = "0.2.4"
+version = "0.3.0"
 description = "Safe multi-account switcher and volume transfer tool for Modal CLI profiles"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -52,3 +52,7 @@ include = ["modal_cockpit*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = [
+    "contract: offline checks against the installed Modal CLI (skipped when modal is not installed)",
+    "live: end-to-end checks on real Modal accounts (need MODAL_COCKPIT_LIVE_SOURCE and MODAL_COCKPIT_LIVE_DEST)",
+]

@@ -203,7 +203,7 @@ Important behavior and limitations:
 - copying a live volume is not snapshot-consistent; stop writers first. Inventory reduces silent-omission and unsafe-path risk but cannot eliminate races with concurrent writers. A failed upload can leave a partial destination volume;
 - `--verify` re-downloads the destination and compares SHA-256 for copied files. Without `--force` it also fails if the destination contains files that were not in the source; for an empty source it checks that the destination has no files. It validates the upload side, but cannot independently prove that Modal's original source download was correct; it increases bandwidth/time and does not roll back a failed copy;
 - transfer cannot bypass Modal billing or access restrictions: the source account must still be able to read the volume;
-- volume metadata/backend version is not copied; auto-created volumes use Modal defaults. Tested against Modal CLI 1.6.4;
+- volume metadata/backend version is not copied; auto-created volumes use Modal defaults. Tested against Modal CLI 1.6.0, 1.6.4 and 1.7.0;
 - legacy `modal.NetworkFileSystem` objects are not supported by this command.
 
 ## Platform support
@@ -286,6 +286,17 @@ modal-cockpit doctor --fix-permissions
 - `MODAL_PROFILE` and credential environment overrides;
 - stale plaintext temporary directories left by interrupted transfers or logins. They are reported, not deleted automatically.
 
+## Message language
+
+Messages are in English by default. Russian is available:
+
+```bash
+modal-cockpit --lang ru doctor      # one command
+export MODAL_COCKPIT_LANG=ru        # every command in this shell
+```
+
+`--lang` goes before the command name and wins over `MODAL_COCKPIT_LANG`. The language changes messages, `--help` and the `message` text in `doctor --json`. JSON keys, check names, `env` output and exit codes stay the same, so scripts should rely on those and not on message text. Usage lines and argument errors printed by the argument parser itself stay in English.
+
 ## Command reference
 
 | Command | Purpose |
@@ -352,6 +363,25 @@ python3 -m venv .venv
 ```
 
 The test suite does not use real `~/.modal.toml` files or real tokens. Browser-login integration is tested with a fake `modal` executable.
+
+Code layout:
+
+| Module | Responsibility |
+|---|---|
+| `core.py` | accounts, Modal config, switch, sync, backups and restore |
+| `modal_cli.py` | every call to the Modal CLI and every assumption about its commands and output |
+| `transfer.py` | volume inventory, staging, copy and verification |
+| `doctor.py` | diagnostics |
+| `isolation.py`, `signals.py` | environment of child processes, signal delivery for `exec` |
+| `store.py`, `crypto.py`, `atomic.py`, `toml_config.py` | encrypted store, atomic writes, TOML editing |
+| `i18n.py`, `messages_ru.py` | message language |
+
+A message is written in English as `tr("...")`. `tests/test_i18n.py` fails until its Russian text is added to `messages_ru.py`.
+
+Two more test groups check the real Modal CLI:
+
+- `pytest -m contract` runs the installed `modal` against a temporary config, offline. It checks the config format, the meaning of `active`, the environment variables that select or override an account, and the commands and flags used by `transfer` and `login`. It is skipped when `modal` is not installed. CI runs it against Modal 1.6.0, 1.6.4 and the newest release, on every push and weekly.
+- `MODAL_COCKPIT_LIVE_SOURCE=<alias> MODAL_COCKPIT_LIVE_DEST=<alias> pytest -m live` runs on two real managed accounts in different workspaces. It creates a volume named `mc-live-<random>`, copies it with verification, checks the copy independently, runs a small Modal function in the destination account that reads the files, and deletes the volumes. It does not change the active account and is never run in CI.
 
 ## License
 

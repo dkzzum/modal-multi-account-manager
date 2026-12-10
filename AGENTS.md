@@ -210,6 +210,11 @@ that the correct account was used, and report the failing command with secrets
 redacted. Do not weaken safety flags, bypass confirmations or change permissions
 unless the user asks for that specific remediation.
 
+## Message language
+
+Messages are in English unless `--lang ru` or `MODAL_COCKPIT_LANG=ru` selects Russian. Do not parse
+message text: use `--json` output, check names and exit codes, which are the same in both languages.
+
 ## Output hygiene
 
 `modal-cockpit list`, `current` and `doctor` are designed not to print tokens.
