@@ -15,6 +15,7 @@ import tomlkit
 
 from .atomic import ensure_private_dir, write_text_atomic
 from .compare import compare_accounts
+from .crypto import utc_now
 from .doctor import run_doctor
 from .errors import CockpitError, ConfigError, ExternalCommandError, StoreError
 from .i18n import tr
@@ -68,10 +69,10 @@ class ModalCockpit:
     def _load_config(self) -> LoadedModalConfig:
         return load_modal_config(self.config_path)
 
-    def _backup_if_exists(self, cfg: LoadedModalConfig, reason: str) -> str | None:
+    def _backup_if_exists(self, cfg: LoadedModalConfig, reason: str, *, automatic: bool = True) -> str | None:
         if not cfg.exists:
             return None
-        return self.store.create_backup(self.config_path, cfg.text, reason=reason)
+        return self.store.create_backup(self.config_path, cfg.text, reason=reason, automatic=automatic)
 
     def _write_config(self, text: str) -> None:
         write_text_atomic(self.config_path, text, mode=0o600)
@@ -247,7 +248,7 @@ class ModalCockpit:
                         bound_profile=existing.get("modal_profile"),
                     )
                 )
-            return self.store.save_account(alias, profile, section_without_active(cfg.data[profile]))
+            return self.store.save_account(alias, profile, section_without_active(cfg.data[profile]), keep_identity=False)
 
     @staticmethod
     def _validate_auth_section(section: dict[str, Any]) -> None:
@@ -320,7 +321,9 @@ class ModalCockpit:
             new_data = validate_rendered_config(new_text, expected_active=profile if make_active else None)
             self._write_config_transaction(cfg, new_text)
 
-            saved = self.store.save_account(alias, profile, section_without_active(new_data[profile]), mark_switched=make_active)
+            saved = self.store.save_account(
+                alias, profile, section_without_active(new_data[profile]), mark_switched=make_active, keep_identity=False
+            )
             if make_active:
                 self.store.set_current_account(alias)
             saved["backup_id"] = backup_id
@@ -436,7 +439,7 @@ class ModalCockpit:
                         config_path=self.config_path,
                     )
                 )
-            backup_id = self._backup_if_exists(cfg, reason)
+            backup_id = self._backup_if_exists(cfg, reason, automatic=False)
             assert backup_id is not None
             return backup_id
 
@@ -566,6 +569,9 @@ class ModalCockpit:
                     "created_at": meta.get("created_at"),
                     "updated_at": meta.get("updated_at"),
                     "last_switched_at": meta.get("last_switched_at"),
+                    "workspace": meta.get("workspace"),
+                    "workspace_id": meta.get("workspace_id"),
+                    "token_expires_at": meta.get("token_expires_at"),
                 }
             )
         return {
@@ -611,6 +617,42 @@ class ModalCockpit:
             key=len,
             reverse=True,
         )
+
+    def check_account_online(self, alias: str) -> dict[str, Any]:
+        """Ask Modal about an account: do the credentials work, whose are they, when do they expire.
+
+        The first successful check records the workspace with the alias. Later checks compare: if the
+        credentials now belong to another workspace, nothing is recorded and ``workspace_changed`` is
+        true. Raises when Modal does not accept the credentials or cannot be reached.
+        """
+
+        alias = validate_name(alias, label=tr("account name"))
+        info = self.modal.token_info(alias)
+        expires_at = info.expires_at.isoformat(timespec="seconds").replace("+00:00", "Z") if info.expires_at else None
+        with self.store.lock():
+            index = self.store.load_index()
+            meta = index["accounts"].get(alias)
+            if meta is None:
+                raise StoreError(tr("account {alias!r} not found in modal-cockpit", alias=alias))
+            recorded = meta.get("workspace")
+            changed = bool(info.workspace_id and meta.get("workspace_id") and meta["workspace_id"] != info.workspace_id)
+            if not changed and info.workspace_id:
+                meta.update(
+                    workspace=info.workspace,
+                    workspace_id=info.workspace_id,
+                    token_expires_at=expires_at,
+                    checked_token_id_sha256=meta.get("token_id_sha256"),
+                    checked_at=utc_now(),
+                )
+                self.store.save_index(index)
+        return {
+            "alias": alias,
+            "workspace": info.workspace,
+            "workspace_id": info.workspace_id,
+            "recorded_workspace": recorded,
+            "workspace_changed": changed,
+            "expires_at": expires_at,
+        }
 
     def account_profile(self, alias: str) -> str:
         return self.store.load_account(alias)["modal_profile"]
@@ -764,5 +806,5 @@ class ModalCockpit:
 
         return compare_accounts(self, source_alias, destination_alias, **options)
 
-    def doctor(self, *, fix_permissions: bool = False) -> list[dict[str, str]]:
-        return run_doctor(self, fix_permissions=fix_permissions)
+    def doctor(self, *, fix_permissions: bool = False, online: bool = False) -> list[dict[str, str]]:
+        return run_doctor(self, fix_permissions=fix_permissions, online=online)

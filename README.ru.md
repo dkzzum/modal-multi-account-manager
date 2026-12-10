@@ -28,29 +28,35 @@ English documentation: [README.md](README.md).
 
 ## Установка
 
-Из исходного кода:
+Требуется Python 3.11 или новее на Linux или macOS, а для `login`, `transfer`, `compare` и сетевых проверок — Modal CLI (`modal`). Переключение аккаунтов и `exec` работают и без него.
+
+Установите команду для своего пользователя через [uv](https://docs.astral.sh/uv/) или `pipx`. Она получит отдельное окружение и появится в `PATH`:
+
+```bash
+uv tool install git+https://github.com/dkzzum/modal-cockpit
+# или
+pipx install git+https://github.com/dkzzum/modal-cockpit
+```
+
+Проверить и позже обновить:
+
+```bash
+modal-cockpit --version
+modal-cockpit doctor
+uv tool upgrade modal-cockpit      # или: pipx upgrade modal-cockpit
+```
+
+`doctor` сообщает, есть ли `modal-cockpit` в `PATH`, и предупреждает, если в `PATH` лежит другая версия, а не та, которую вы запускаете.
+
+Для разработки используйте клон исходного кода (см. [Разработка](#разработка)):
 
 ```bash
 git clone https://github.com/dkzzum/modal-cockpit.git
 cd modal-cockpit
 python3 -m venv .venv
-.venv/bin/pip install -e .
-```
-
-После этого команда доступна как:
-
-```bash
+.venv/bin/pip install -e '.[dev]'
 .venv/bin/modal-cockpit --help
 ```
-
-Для удобства можно сделать symlink в каталог, который есть в `PATH`:
-
-```bash
-mkdir -p ~/.local/bin
-ln -sf "$PWD/.venv/bin/modal-cockpit" ~/.local/bin/modal-cockpit
-```
-
-Требуется Python 3.11+. Сам Modal CLI нужен только для `login` и `switch --verify`; базовые `capture/add/switch/exec` работают и без установленного `modal`.
 
 ## Быстрый старт
 
@@ -253,7 +259,7 @@ modal-cockpit backup --reason before-rotation
 modal-cockpit backups
 ```
 
-Backups никогда не удаляются автоматически, и каждый backup хранит credentials, которые были в config на тот момент, — они расшифровываются локальным ключом. После ротации или отзыва токенов удаляйте старые backups явно:
+Каждый backup хранит credentials, которые были в config на тот момент, — они расшифровываются локальным ключом. Поэтому их число ограничено: modal-cockpit делает backup перед каждым изменением конфига и хранит 20 самых новых таких автоматических backups, удаляя более старые. В `MODAL_COCKPIT_BACKUP_KEEP` можно задать другое число или `all`, чтобы хранить все. Ручные backups (`modal-cockpit backup`) автоматически не удаляются никогда. После ротации или отзыва токенов удаляйте старые backups явно:
 
 ```bash
 modal-cockpit backups --prune --keep 20 --yes
@@ -305,6 +311,14 @@ modal-cockpit doctor --strict
 modal-cockpit doctor --fix-permissions
 ```
 
+Можно спросить и сам Modal. `--online` проверяет для каждого аккаунта, что Modal принимает credentials и что они по-прежнему принадлежат тому же workspace:
+
+```bash
+modal-cockpit doctor --online
+```
+
+Первая сетевая проверка записывает workspace каждого аккаунта (его показывает `list`). Если следующая проверка обнаружит под тем же аккаунтом credentials другого workspace, например после `modal token new` не в той сессии браузера, это будет ошибкой. Если изменение намеренное, примите его командой `modal-cockpit capture <alias> --profile <profile>`. `switch <alias> --verify` выполняет ту же проверку для одного аккаунта. Если у токена есть срок действия, он тоже записывается, и `doctor` предупреждает о нём в последние семь дней, в том числе без `--online`.
+
 `doctor` проверяет:
 
 - наличие `modal` в `PATH`;
@@ -313,6 +327,9 @@ modal-cockpit doctor --fix-permissions
 - права конфигурации;
 - читаемость encrypted snapshots;
 - `MODAL_PROFILE` и credential env overrides;
+- есть ли сам `modal-cockpit` в `PATH` и той же ли он версии;
+- сколько хранится backups и записей о переносах;
+- токен, срок действия которого скоро истекает, если сетевая проверка записала этот срок;
 - stale plaintext temporary directories после прерванных transfer/login. Они показываются в диагностике, но автоматически не удаляются.
 
 ## Язык сообщений

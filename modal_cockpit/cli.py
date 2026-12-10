@@ -6,7 +6,6 @@ import json
 import os
 import shlex
 import signal
-import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -17,7 +16,6 @@ from .core import ModalCockpit
 from .errors import CockpitError, ExternalCommandError
 from .i18n import LANGUAGE_ENV, LANGUAGES, resolve_language, set_language, tr
 from .isolation import CREDENTIAL_ENV_VARS, ISOLATION_ENV_VARS
-from .modal_cli import ModalCli
 from .paths import coerce_path, default_modal_config_path, default_store_home
 from .transfer import format_size
 
@@ -110,28 +108,29 @@ def cmd_login(args: argparse.Namespace) -> int:
 
 
 def verify_after_switch(cockpit: ModalCockpit, alias: str) -> int:
-    modal = ModalCli.executable()
-    if not modal:
-        print(tr("verify: Modal CLI not found, check skipped"), file=sys.stderr)
-        return 1
-    env = cockpit.build_exec_environment(alias)
     try:
-        completed = subprocess.run(
-            [modal, "token", "info"],
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=20,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        print(tr("verify: modal token info did not answer within 20 seconds"), file=sys.stderr)
+        result = cockpit.check_account_online(alias)
+    except CockpitError as exc:
+        print(tr("verify: {message}", message=exc), file=sys.stderr)
         return 1
-    if completed.returncode == 0:
-        print(tr("verify: modal token info OK"))
-        return 0
-    print(tr("verify: modal token info exited with code {returncode}", returncode=completed.returncode), file=sys.stderr)
-    return completed.returncode or 1
+    if result["workspace_changed"]:
+        print(
+            tr(
+                "verify: the credentials belong to workspace {current}, but account {alias!r} was {recorded}; if "
+                "that is intended, accept it with `modal-cockpit capture {alias} --profile {profile}`",
+                current=result["workspace"],
+                alias=alias,
+                recorded=result["recorded_workspace"],
+                profile=cockpit.account_profile(alias),
+            ),
+            file=sys.stderr,
+        )
+        return 1
+    if result["workspace"]:
+        print(tr("verify: Modal accepts the credentials (workspace: {workspace})", workspace=result["workspace"]))
+    else:
+        print(tr("verify: Modal accepts the credentials"))
+    return 0
 
 
 def cmd_switch(args: argparse.Namespace) -> int:
@@ -184,6 +183,8 @@ def cmd_list(args: argparse.Namespace) -> int:
         missing = " missing-in-config" if not item["present_in_config"] else ""
         fp = item.get("token_id_sha256") or ""
         fp_text = f" token-sha256:{fp[:12]}…" if fp else ""
+        if item.get("workspace"):
+            fp_text += f" workspace={item['workspace']}"
         print(
             f" {marker} {item['alias']}  profile={item['modal_profile']}  "
             f"auth={item['auth_type']}{fp_text}{missing}"
@@ -545,7 +546,7 @@ def cmd_remove(args: argparse.Namespace) -> int:
 
 def cmd_doctor(args: argparse.Namespace) -> int:
     cockpit = build_cockpit(args)
-    checks = cockpit.doctor(fix_permissions=args.fix_permissions)
+    checks = cockpit.doctor(fix_permissions=args.fix_permissions, online=args.online)
     worst = 0
     for item in checks:
         if not args.json:
@@ -602,7 +603,7 @@ def make_parser() -> argparse.ArgumentParser:
     for name in ("switch", "use"):
         p = sub.add_parser(name, help=tr("switch the active Modal profile in one action"))
         p.add_argument("alias")
-        p.add_argument("--verify", action="store_true", help=tr("run modal token info after switching"))
+        p.add_argument("--verify", action="store_true", help=tr("ask Modal whether the credentials work after switching"))
         p.add_argument(
             "--force-snapshot",
             action="store_true",
@@ -691,6 +692,11 @@ def make_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("doctor", help=tr("validate config/store state and permissions"))
     p.add_argument("--fix-permissions", action="store_true", help=tr("chmod Modal config to 0600 if needed"))
     p.add_argument("--strict", action="store_true", help=tr("return non-zero on warnings/errors"))
+    p.add_argument(
+        "--online",
+        action="store_true",
+        help=tr("also ask Modal whether each account's credentials work and which workspace they belong to"),
+    )
     p.add_argument("--json", action="store_true", help=tr("machine-readable output"))
     p.set_defaults(func=cmd_doctor)
 

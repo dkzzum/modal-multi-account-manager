@@ -1088,3 +1088,112 @@ def test_interrupted_atomic_write_removes_its_temp_file(tmp_path: Path, monkeypa
     with pytest.raises(KeyboardInterrupt):
         atomic_module.write_text_atomic(target, "token_secret = 'x'\n")
     assert list(tmp_path.iterdir()) == []
+
+
+def automatic_and_manual(cockpit) -> tuple[list[str], list[str]]:
+    from modal_cockpit.store import is_automatic_backup
+
+    names = sorted(path.name for path in cockpit.store.backups_dir.glob("*.mcbackup"))
+    return [name for name in names if is_automatic_backup(name)], [name for name in names if not is_automatic_backup(name)]
+
+
+def test_automatic_backups_are_limited_and_manual_ones_are_kept(cockpit, monkeypatch):
+    monkeypatch.setenv("MODAL_COCKPIT_BACKUP_KEEP", "3")
+    seed_alpha_beta(cockpit)
+    cockpit.capture("alpha", profile="alpha")
+    cockpit.capture("beta", profile="beta")
+    manual = [cockpit.backup_now(), cockpit.backup_now(reason="before-upgrade")]
+
+    created = [cockpit.switch(alias).backup_id for alias in ("beta", "alpha", "beta", "alpha", "beta")]
+
+    automatic, kept_manual = automatic_and_manual(cockpit)
+    assert automatic == created[-3:], "the newest three automatic backups remain"
+    assert kept_manual == sorted(manual), "manual backups are never deleted automatically"
+    assert "manual-before-upgrade" in manual[1]
+    restored = cockpit.restore_backup(manual[0])
+    assert restored in automatic_and_manual(cockpit)[0]
+    assert read_toml(cockpit.config_path)["alpha"]["active"] is True
+
+
+def test_backup_limit_setting(cockpit, monkeypatch):
+    from modal_cockpit.store import automatic_backup_limit, is_automatic_backup
+
+    assert automatic_backup_limit() == 20
+    monkeypatch.setenv("MODAL_COCKPIT_BACKUP_KEEP", "all")
+    assert automatic_backup_limit() is None
+    seed_alpha_beta(cockpit)
+    cockpit.capture("alpha", profile="alpha")
+    cockpit.capture("beta", profile="beta")
+    for alias in ("beta", "alpha") * 12:
+        cockpit.switch(alias)
+    assert len(automatic_and_manual(cockpit)[0]) == 24
+
+    assert is_automatic_backup("20261125T121633123456Z-abcdef123456-before-switch-dk52.mcbackup")
+    assert is_automatic_backup("20261125T121633123456Z-abcdef123456-before-restore.mcbackup")
+    assert not is_automatic_backup("20261125T121633123456Z-abcdef123456-manual.mcbackup")
+    assert not is_automatic_backup("20261125T121633123456Z-abcdef123456-my-before-note.mcbackup")
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "many", "1.5"])
+def test_invalid_backup_limit_stops_before_the_config_changes(cockpit, monkeypatch, value):
+    seed_alpha_beta(cockpit)
+    cockpit.capture("alpha", profile="alpha")
+    cockpit.capture("beta", profile="beta")
+    before = cockpit.config_path.read_text(encoding="utf-8")
+    monkeypatch.setenv("MODAL_COCKPIT_BACKUP_KEEP", value)
+
+    with pytest.raises(StoreError, match="MODAL_COCKPIT_BACKUP_KEEP must be a positive number or 'all'"):
+        cockpit.switch("beta")
+
+    assert cockpit.config_path.read_text(encoding="utf-8") == before
+    assert list(cockpit.store.backups_dir.glob("*.mcbackup")) == []
+    manual = cockpit.backup_now()
+    assert automatic_and_manual(cockpit) == ([], [manual]), "a manual backup does not depend on the limit"
+
+
+def test_doctor_counts_automatic_and_manual_backups(cockpit, monkeypatch):
+    seed_alpha_beta(cockpit)
+    cockpit.capture("alpha", profile="alpha")
+    cockpit.capture("beta", profile="beta")
+    cockpit.backup_now()
+    cockpit.switch("beta")
+    cockpit.switch("alpha")
+
+    (check,) = [item for item in cockpit.doctor() if item["name"] == "backups"]
+    assert check["level"] == "ok"
+    assert "2 automatic (the newest 20 are kept), 1 manual" in check["message"]
+
+    monkeypatch.setenv("MODAL_COCKPIT_BACKUP_KEEP", "nonsense")
+    (check,) = [item for item in cockpit.doctor() if item["name"] == "backups"]
+    assert check["level"] == "error"
+
+
+def command_check(cockpit) -> dict:
+    (check,) = [item for item in cockpit.doctor() if item["name"] == "command"]
+    return check
+
+
+def test_doctor_says_whether_the_command_is_on_path_and_in_which_version(cockpit, tmp_path: Path, monkeypatch):
+    import modal_cockpit
+
+    bin_dir = tmp_path / "user-bin"
+    bin_dir.mkdir()
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin")
+
+    missing = command_check(cockpit)
+    assert missing["level"] == "ok", "running from a checkout is not a fault"
+    assert "is not on PATH" in missing["message"] and "uv tool install git+https://github.com/dkzzum/modal-cockpit" in missing["message"]
+
+    installed = bin_dir / "modal-cockpit"
+    installed.write_text(f"#!/bin/sh\necho 'modal-cockpit {modal_cockpit.__version__}'\n", encoding="utf-8")
+    installed.chmod(0o755)
+    same = command_check(cockpit)
+    assert same["level"] == "ok" and str(installed) in same["message"]
+
+    installed.write_text("#!/bin/sh\necho 'modal-cockpit 0.2.2'\n", encoding="utf-8")
+    other = command_check(cockpit)
+    assert other["level"] == "warn"
+    assert "is version 0.2.2, but this one is " + modal_cockpit.__version__ in other["message"]
+
+    installed.write_text("#!/bin/sh\nexit 3\n", encoding="utf-8")
+    assert command_check(cockpit)["level"] == "ok", "a command that cannot be asked is not reported as another version"

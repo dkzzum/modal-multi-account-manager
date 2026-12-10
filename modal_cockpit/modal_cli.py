@@ -6,6 +6,8 @@ import re
 import shutil
 import subprocess
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import IO, Any, Protocol
 
 from .errors import ExternalCommandError
@@ -26,6 +28,34 @@ class AccountContext(Protocol):
     def account_profile(self, alias: str) -> str: ...
 
     def account_token(self, alias: str) -> tuple[str, str] | None: ...
+
+
+@dataclass(frozen=True)
+class TokenInfo:
+    """What Modal says about the credentials of an account."""
+
+    workspace: str | None
+    workspace_id: str | None
+    expires_at: datetime | None
+
+
+def parse_token_info(text: str) -> TokenInfo:
+    """Read the output of ``modal token info``. Lines that are missing or unreadable become None."""
+
+    workspace = re.search(r"^\s*Workspace:\s*(.+?)\s*(?:\((\S+)\))?\s*$", text, re.MULTILINE)
+    expires = re.search(r"^\s*Expires at:\s*(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", text, re.MULTILINE)
+    expires_at = None
+    if expires:
+        try:
+            # Modal prints the time in the zone of this computer.
+            expires_at = datetime.strptime(expires.group(1), "%Y-%m-%d %H:%M:%S").astimezone(UTC)
+        except ValueError:
+            expires_at = None
+    return TokenInfo(
+        workspace=workspace.group(1) if workspace else None,
+        workspace_id=workspace.group(2) if workspace else None,
+        expires_at=expires_at,
+    )
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -93,6 +123,40 @@ class ModalCli:
             major, minor, patch = (int(part) for part in match.groups())
             return major, minor, patch
         return None
+
+    def token_info(self, alias: str, *, timeout: float = 30.0) -> TokenInfo:
+        """Ask Modal whether the account's credentials work and which workspace they belong to."""
+
+        modal = self.executable()
+        if modal is None:
+            raise ExternalCommandError(tr("Modal CLI not found in PATH; install modal first"))
+        try:
+            completed = subprocess.run(
+                [modal, "token", "info"],
+                env=self.accounts.build_exec_environment(alias),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ExternalCommandError(
+                tr("modal token info did not answer within {seconds:.0f} seconds", seconds=timeout)
+            ) from exc
+        except OSError as exc:
+            raise ExternalCommandError(tr("failed to run Modal CLI {modal!r}: {exc}", modal=modal, exc=exc)) from exc
+        if completed.returncode != 0:
+            detail = self.redact_for_alias((completed.stderr or "") + "\n" + (completed.stdout or ""), alias).strip()
+            raise ExternalCommandError(
+                tr(
+                    "Modal did not accept the credentials of account {alias!r} or could not be reached: {detail}",
+                    alias=alias,
+                    detail=detail[-600:] or tr("modal token info exited with code {returncode}", returncode=completed.returncode),
+                )
+            )
+        return parse_token_info(completed.stdout or "")
 
     def token_new(self, modal_path: str, env: dict[str, str], alias: str, *, expires_in: str | None = None) -> int:
         command = [modal_path, "token", "new", "--no-activate"]

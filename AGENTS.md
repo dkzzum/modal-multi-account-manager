@@ -32,6 +32,10 @@ modal-cockpit current --json
 modal-cockpit doctor --strict --json
 ```
 
+`modal-cockpit doctor --online --strict --json` also asks Modal whether each account's
+credentials are accepted and still belong to the workspace recorded for that account.
+Run it before a migration, or when a command fails with an authentication error.
+
 Use the exact account alias from `modal-cockpit list`; do not guess aliases. If
 no suitable managed account exists, stop and ask the user which account to use or
 ask them to configure one. Do not create, capture or login an account on your own

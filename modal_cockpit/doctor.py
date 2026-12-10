@@ -2,24 +2,121 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shutil
 import stat
+import subprocess
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from . import __version__
+from .errors import CockpitError, StoreError
 from .i18n import tr
 from .isolation import CREDENTIAL_ENV_VARS, RUNTIME_ENV_VARS, TRANSPORT_ENV_VARS
 from .modal_cli import MINIMUM_VERSION, ModalCli
+from .store import automatic_backup_limit, is_automatic_backup
 from .toml_config import active_profiles
 
 if TYPE_CHECKING:
     from .core import ModalCockpit
 
+EXPIRY_WARNING_DAYS = 7
 
-def run_doctor(cockpit: ModalCockpit, *, fix_permissions: bool = False) -> list[dict[str, str]]:
+
+def installed_version(executable: str) -> str | None:
+    """Version reported by a modal-cockpit executable, or None when it cannot be asked."""
+
+    try:
+        completed = subprocess.run([executable, "--version"], capture_output=True, text=True, timeout=10, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    match = re.search(r"(\d+\.\d+\.\d+\S*)", completed.stdout)
+    return match.group(1) if match and completed.returncode == 0 else None
+
+
+def run_doctor(cockpit: ModalCockpit, *, fix_permissions: bool = False, online: bool = False) -> list[dict[str, str]]:
     checks: list[dict[str, str]] = []
 
     def add(level: str, name: str, message: str) -> None:
         checks.append({"level": level, "name": name, "message": message})
+
+    def check_online(alias: str, profile: str) -> None:
+        try:
+            result = cockpit.check_account_online(alias)
+        except CockpitError as exc:
+            add("error", f"account-online:{alias}", str(exc))
+            return
+        if result["workspace_changed"]:
+            add(
+                "error",
+                f"account-online:{alias}",
+                tr(
+                    "the credentials now belong to workspace {current}, but this account was {recorded}; if that "
+                    "is intended, accept it with `modal-cockpit capture {alias} --profile {profile}`",
+                    current=result["workspace"],
+                    recorded=result["recorded_workspace"],
+                    alias=alias,
+                    profile=profile,
+                ),
+            )
+        elif result["workspace"]:
+            add("ok", f"account-online:{alias}", tr("Modal accepts the credentials; workspace {workspace}", workspace=result["workspace"]))
+        else:
+            add("ok", f"account-online:{alias}", tr("Modal accepts the credentials"))
+
+    def check_expiry(alias: str) -> None:
+        """Warn about a token that expires soon, from what the last online check recorded for this token."""
+
+        meta = cockpit.store.load_index()["accounts"].get(alias, {})
+        recorded = meta.get("token_expires_at")
+        if not recorded or meta.get("checked_token_id_sha256") != meta.get("token_id_sha256"):
+            return
+        try:
+            expires = datetime.fromisoformat(recorded)
+        except ValueError:
+            return
+        days = (expires - datetime.now(UTC)).total_seconds() / 86400
+        if days < 0:
+            message = tr("the token expired on {date}; get a new one with `modal-cockpit login {alias}`", date=expires.date(), alias=alias)
+        elif days < EXPIRY_WARNING_DAYS:
+            message = tr(
+                "the token expires on {date}, in {days:.0f} days; get a new one with `modal-cockpit login {alias}`",
+                date=expires.date(),
+                days=days,
+                alias=alias,
+            )
+        else:
+            return
+        add("warn", f"token-expiry:{alias}", message)
+
+    installed = shutil.which("modal-cockpit")
+    if installed is None:
+        add(
+            "ok",
+            "command",
+            tr(
+                "modal-cockpit {version} is not on PATH: scripts and agents that call it by name will not find it; "
+                "install it with `uv tool install git+https://github.com/dkzzum/modal-cockpit`",
+                version=__version__,
+            ),
+        )
+    else:
+        other = installed_version(installed)
+        if other in (None, __version__):
+            add("ok", "command", tr("modal-cockpit {version} is on PATH: {path}", version=__version__, path=installed))
+        else:
+            add(
+                "warn",
+                "command",
+                tr(
+                    "the modal-cockpit on PATH ({path}) is version {other}, but this one is {version}; scripts and "
+                    "agents will run the other one",
+                    path=installed,
+                    other=other,
+                    version=__version__,
+                ),
+            )
 
     modal_path = ModalCli.executable()
     if modal_path:
@@ -107,6 +204,13 @@ def run_doctor(cockpit: ModalCockpit, *, fix_permissions: bool = False) -> list[
                     add("ok", f"account:{alias}", tr("the encrypted snapshot is readable"))
             except Exception as exc:  # noqa: BLE001
                 add("error", f"account:{alias}", str(exc))
+                continue
+            if online:
+                if cfg is None or profile not in cfg.data:
+                    add("warn", f"account-online:{alias}", tr("not checked: the profile is not in Modal config"))
+                else:
+                    check_online(alias, profile)
+            check_expiry(alias)
     except Exception as exc:  # noqa: BLE001
         add("error", "store-index", str(exc))
 
@@ -126,19 +230,27 @@ def run_doctor(cockpit: ModalCockpit, *, fix_permissions: bool = False) -> list[
             ),
         )
     try:
-        backup_count = sum(1 for _ in cockpit.store.backups_dir.glob("*.mcbackup"))
+        backups = [path.name for path in cockpit.store.backups_dir.glob("*.mcbackup")]
     except OSError:
-        backup_count = 0
-    if backup_count:
-        add(
-            "ok",
-            "backups",
-            tr(
-                "encrypted backups: {backup_count}; old credentials in them stay decryptable, remove extra "
-                "ones with `modal-cockpit backups --prune --keep N`",
-                backup_count=backup_count,
-            ),
-        )
+        backups = []
+    if backups:
+        automatic = sum(1 for name in backups if is_automatic_backup(name))
+        try:
+            limit = automatic_backup_limit()
+            add(
+                "ok",
+                "backups",
+                tr(
+                    "encrypted backups: {automatic} automatic (the newest {limit} are kept), {manual} manual (never "
+                    "deleted automatically); each holds the credentials of its time, remove extra ones with "
+                    "`modal-cockpit backups --prune --keep N`",
+                    automatic=automatic,
+                    limit=tr("all") if limit is None else limit,
+                    manual=len(backups) - automatic,
+                ),
+            )
+        except StoreError as exc:
+            add("error", "backups", str(exc))
 
     try:
         state_count = sum(1 for _ in (cockpit.store.root / "transfers").glob("*.mctransfer"))

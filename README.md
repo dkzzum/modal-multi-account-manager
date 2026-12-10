@@ -30,31 +30,34 @@ By default, the live `~/.modal.toml` is considered newer than the encrypted snap
 
 ## Installation
 
-Requirements:
+Requirements: Python 3.11 or newer on Linux or macOS, and the Modal CLI (`modal`) for `login`, `transfer`, `compare` and the online checks. Switching accounts and `exec` work without it.
 
-- Python 3.11 or newer;
-- Modal CLI for browser login and `switch --verify` (the core switcher itself can write the config without Modal CLI).
+Install the command for your user with [uv](https://docs.astral.sh/uv/) or `pipx`. It gets its own environment and lands on `PATH`:
 
-From a source checkout:
+```bash
+uv tool install git+https://github.com/dkzzum/modal-cockpit
+# or
+pipx install git+https://github.com/dkzzum/modal-cockpit
+```
+
+Check it and, later, update it:
+
+```bash
+modal-cockpit --version
+modal-cockpit doctor
+uv tool upgrade modal-cockpit      # or: pipx upgrade modal-cockpit
+```
+
+`doctor` tells you whether `modal-cockpit` is on `PATH` and warns when the one on `PATH` is a different version from the one you are running.
+
+For development, use a source checkout (see [Development](#development)):
 
 ```bash
 git clone https://github.com/dkzzum/modal-cockpit.git
 cd modal-cockpit
 python3 -m venv .venv
-.venv/bin/pip install -e .
-```
-
-Then run:
-
-```bash
+.venv/bin/pip install -e '.[dev]'
 .venv/bin/modal-cockpit --help
-```
-
-Alternatively, install the checkout with `pipx`:
-
-```bash
-pipx install .
-modal-cockpit --help
 ```
 
 ## Quick start
@@ -260,7 +263,7 @@ List backups:
 modal-cockpit backups
 ```
 
-Backups are never deleted automatically, and every backup keeps the credentials that were in the config at that moment, decryptable with the local key. After rotating or revoking tokens, delete the old ones explicitly:
+Every backup keeps the credentials that were in the config at that moment, decryptable with the local key. So their number is limited: modal-cockpit makes a backup before each change of the config and keeps the newest 20 of these automatic backups, deleting older ones. Set `MODAL_COCKPIT_BACKUP_KEEP` to another number, or to `all` to keep everything. Manual backups (`modal-cockpit backup`) are never deleted automatically. After rotating or revoking tokens, delete old backups explicitly:
 
 ```bash
 modal-cockpit backups --prune --keep 20 --yes
@@ -312,6 +315,14 @@ Fix permissions of the Modal config to `0600`:
 modal-cockpit doctor --fix-permissions
 ```
 
+Ask Modal as well. `--online` checks, for every account, that Modal accepts the credentials and that they still belong to the same workspace:
+
+```bash
+modal-cockpit doctor --online
+```
+
+The first online check records the workspace of each account (`list` shows it). If a later check finds credentials of another workspace under the same account, for example after `modal token new` was run in the wrong browser session, it is reported as an error. If the change is intended, accept it with `modal-cockpit capture <alias> --profile <profile>`. `switch <alias> --verify` runs the same check for one account. When a token has an expiry date, it is recorded too, and `doctor` warns during its last seven days, also without `--online`.
+
 `doctor` checks:
 
 - whether `modal` is available in `PATH`;
@@ -320,6 +331,9 @@ modal-cockpit doctor --fix-permissions
 - config file permissions;
 - readability of encrypted account snapshots;
 - `MODAL_PROFILE` and credential environment overrides;
+- whether `modal-cockpit` itself is on `PATH`, and in the same version;
+- how many backups and transfer records are kept;
+- a token that is about to expire, if an online check has recorded its expiry;
 - stale plaintext temporary directories left by interrupted transfers or logins. They are reported, not deleted automatically.
 
 ## Message language

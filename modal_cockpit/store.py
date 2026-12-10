@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import re
 import unicodedata
 from datetime import UTC, date, datetime, time
@@ -17,6 +18,12 @@ from .i18n import tr
 INDEX_VERSION = 1
 ACCOUNT_KIND = "modal-profile"
 BACKUP_KIND = "modal-config-backup"
+
+
+IDENTITY_FIELDS = ("workspace", "workspace_id", "token_expires_at", "checked_token_id_sha256", "checked_at")
+"""What an online check learned about an account. Kept in the index next to the other metadata."""
+BACKUP_KEEP_ENV = "MODAL_COCKPIT_BACKUP_KEEP"
+DEFAULT_BACKUP_KEEP = 20
 
 
 TOML_TYPE_KEY = "__modal_cockpit_toml_type__"
@@ -97,6 +104,26 @@ def slugify(value: str) -> str:
     slug = "".join(ch.lower() if ch.isalnum() else "-" for ch in normalized)
     slug = re.sub(r"[-_]{2,}", "-", slug).strip("-. _")
     return slug[:48] or "account"
+
+
+def is_automatic_backup(backup_id: str) -> bool:
+    """True for a backup modal-cockpit made on its own before changing the config, false for a manual one."""
+
+    parts = backup_id.removesuffix(".mcbackup").split("-", 2)
+    return len(parts) == 3 and parts[2].startswith("before-")
+
+
+def automatic_backup_limit() -> int | None:
+    """How many automatic backups to keep: ``MODAL_COCKPIT_BACKUP_KEEP`` (a number or ``all``), 20 by default."""
+
+    raw = os.environ.get(BACKUP_KEEP_ENV, "").strip().lower()
+    if not raw:
+        return DEFAULT_BACKUP_KEEP
+    if raw == "all":
+        return None
+    if not raw.isdigit() or int(raw) < 1:
+        raise StoreError(tr("{env} must be a positive number or 'all', not {value!r}", env=BACKUP_KEEP_ENV, value=raw))
+    return int(raw)
 
 
 def fingerprint(value: Any) -> str | None:
@@ -209,7 +236,15 @@ class Store:
         section: dict[str, Any],
         *,
         mark_switched: bool = False,
+        keep_identity: bool = True,
     ) -> dict[str, Any]:
+        """Encrypt and store a profile section.
+
+        The workspace recorded by an online check stays with the alias when credentials are picked
+        up automatically, so a token of another workspace is noticed. Commands that set credentials
+        on purpose pass ``keep_identity=False``.
+        """
+
         alias = validate_name(alias, label=tr("account name"))
         modal_profile = validate_name(modal_profile, label=tr("Modal profile name"))
         if not isinstance(section, dict):
@@ -250,6 +285,8 @@ class Store:
             "token_id_sha256": fingerprint(section.get("token_id")),
             "auth_type": auth_type(section),
         }
+        if keep_identity:
+            metadata.update({key: previous_meta[key] for key in IDENTITY_FIELDS if key in previous_meta})
         index["accounts"][alias] = metadata
         self.save_index(index)
         return copy.deepcopy(metadata)
@@ -295,7 +332,15 @@ class Store:
         index["current_account"] = alias
         self.save_index(index)
 
-    def create_backup(self, config_path: Path, text: str, *, reason: str) -> str:
+    def create_backup(self, config_path: Path, text: str, *, reason: str, automatic: bool = True) -> str:
+        """Store an encrypted copy of the config.
+
+        Automatic backups, made before modal-cockpit changes the config, are limited in number: the
+        oldest ones beyond the limit are deleted, because each holds the credentials of its time.
+        Manual backups are never deleted automatically.
+        """
+
+        limit = automatic_backup_limit() if automatic else None
         self.ensure_layout()
         now = utc_now()
         digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -310,10 +355,19 @@ class Store:
         }
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
         safe_reason = slugify(reason)[:32]
+        if automatic != safe_reason.startswith("before-"):
+            # The name tells the two kinds apart, whatever reason text the caller chose.
+            safe_reason = (("before-" if automatic else "manual-") + safe_reason)[:39]
         backup_id = f"{stamp}-{digest[:12]}-{safe_reason}.mcbackup"
         path = self.backups_dir / backup_id
         envelope = self.cipher.encrypt(BACKUP_KIND, canonical_json_bytes(payload))
         write_text_atomic(path, envelope, mode=0o600)
+        if limit is not None:
+            automatic_backups = sorted(
+                item for item in self.backups_dir.glob("*.mcbackup") if item.is_file() and is_automatic_backup(item.name)
+            )
+            for old in automatic_backups[:-limit]:
+                old.unlink()
         return backup_id
 
     def read_backup(self, backup_id: str) -> dict[str, Any]:
