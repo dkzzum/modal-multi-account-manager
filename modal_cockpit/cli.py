@@ -107,35 +107,9 @@ def cmd_login(args: argparse.Namespace) -> int:
     return 0
 
 
-def verify_after_switch(cockpit: ModalCockpit, alias: str) -> int:
-    try:
-        result = cockpit.check_account_online(alias)
-    except CockpitError as exc:
-        print(tr("verify: {message}", message=exc), file=sys.stderr)
-        return 1
-    if result["workspace_changed"]:
-        print(
-            tr(
-                "verify: the credentials belong to workspace {current}, but account {alias!r} was {recorded}; if "
-                "that is intended, accept it with `modal-cockpit capture {alias} --profile {profile}`",
-                current=result["workspace"],
-                alias=alias,
-                recorded=result["recorded_workspace"],
-                profile=cockpit.account_profile(alias),
-            ),
-            file=sys.stderr,
-        )
-        return 1
-    if result["workspace"]:
-        print(tr("verify: Modal accepts the credentials (workspace: {workspace})", workspace=result["workspace"]))
-    else:
-        print(tr("verify: Modal accepts the credentials"))
-    return 0
-
-
 def cmd_switch(args: argparse.Namespace) -> int:
     cockpit = build_cockpit(args)
-    result = cockpit.switch(args.alias, force_snapshot=args.force_snapshot)
+    result = cockpit.switch(args.alias, force_snapshot=args.force_snapshot, verify=args.verify)
     if result.changed:
         print(tr("active profile: {profile} (account: {alias})", profile=result.modal_profile, alias=result.alias))
     else:
@@ -152,8 +126,8 @@ def cmd_switch(args: argparse.Namespace) -> int:
             ),
             file=sys.stderr,
         )
-    if args.verify:
-        return verify_after_switch(cockpit, args.alias)
+    if result.verification:
+        print(tr("verify: Modal accepts the credentials (workspace: {workspace})", workspace=result.verification.workspace))
     return 0
 
 
@@ -307,7 +281,8 @@ def cmd_transfer(args: argparse.Namespace) -> int:
         "staging_parent": Path(args.staging_dir).expanduser() if args.staging_dir else None,
         "source_environment": args.source_env,
         "destination_environment": args.dest_env,
-        "verify": args.verify,
+        "verify": args.verify or args.verify_full,
+        "verify_full": args.verify_full,
         "remote": args.remote,
         "resume": not args.no_resume,
         "dry_run": args.dry_run,
@@ -390,6 +365,8 @@ def print_plan(item: dict[str, Any]) -> None:
         )
     )
     print(tr("  to copy:        {files} files, {size}", files=item["copy_files"], size=format_size(item["copy_bytes"])))
+    if item["check_files"]:
+        print(tr("  of these, {count} require a content check before replacement", count=item["check_files"]))
     print(
         tr("  already copied: {files} files, {size}", files=item["skipped_files"], size=format_size(item["skipped_bytes"]))
     )
@@ -443,9 +420,15 @@ def cmd_compare(args: argparse.Namespace) -> int:
         )
     for name in volumes["same"]:
         print(tr("  same in both: {item}", item=described(name)))
+    for name in volumes["fs_mismatch"]:
+        versions = volumes["fs_versions"][name]
+        print(tr(
+            "  {name}: VolumeFS v{source} -> v{destination}; use a new destination volume to preserve the version",
+            name=name, **versions,
+        ))
     if not volumes["source"]:
         print(tr("  nothing in {source}", source=source))
-    unfinished = [*volumes["missing"], *(item["name"] for item in volumes["different"])]
+    unfinished = [*volumes["missing"], *(item["name"] for item in volumes["different"] if item["name"] not in volumes["fs_mismatch"])]
     if unfinished:
         print(
             tr(
@@ -603,7 +586,7 @@ def make_parser() -> argparse.ArgumentParser:
     for name in ("switch", "use"):
         p = sub.add_parser(name, help=tr("switch the active Modal profile in one action"))
         p.add_argument("alias")
-        p.add_argument("--verify", action="store_true", help=tr("ask Modal whether the credentials work after switching"))
+        p.add_argument("--verify", action="store_true", help=tr("verify the target workspace before switching"))
         p.add_argument(
             "--force-snapshot",
             action="store_true",
@@ -643,6 +626,7 @@ def make_parser() -> argparse.ArgumentParser:
     p.add_argument("--yes", action="store_true", help=tr("confirm remote writes without an interactive prompt"))
     p.add_argument("--json", action="store_true", help=tr("print machine-readable transfer summary"))
     p.add_argument("--verify", action="store_true", help=tr("read copied files back from the destination and compare SHA-256"))
+    p.add_argument("--verify-full", action="store_true", help=tr("recheck SHA-256 on both sides, including earlier copies"))
     p.add_argument("--staging-dir", help=tr("directory used as the parent for temporary local transfer data"))
     p.add_argument("--dry-run", action="store_true", help=tr("show what would be copied and change nothing"))
     p.add_argument(

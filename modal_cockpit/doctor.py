@@ -269,13 +269,14 @@ def run_doctor(cockpit: ModalCockpit, *, fix_permissions: bool = False, online: 
         )
 
     tmp_dir = cockpit.store.root / "tmp"
-    if tmp_dir.exists():
+    if tmp_dir.exists() or any(cockpit.store.root.glob("profile-check-*")):
         try:
             stale = sorted(
                 path.name
                 for pattern in ("volume-transfer-*", "volume-verify-*", "login-*")
                 for path in tmp_dir.glob(pattern)
             )
+            stale.extend(path.name for path in cockpit.store.root.glob("profile-check-*"))
         except OSError as exc:
             add("warn", "temporary-files", tr("could not check temporary directories: {exc}", exc=exc))
         else:

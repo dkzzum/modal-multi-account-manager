@@ -125,10 +125,10 @@ modal-cockpit use work
 Internally, switching performs the following steps:
 
 1. acquires the cross-process store lock;
-2. synchronizes encrypted snapshots from live managed profiles;
-3. creates an encrypted backup of the current Modal config;
-4. restores the target profile section if it is missing;
-5. makes the target profile the only active profile;
+2. resolves the target profile, using its encrypted snapshot if missing;
+3. with `--verify`, checks that candidate in a private temporary config before changing the active profile;
+4. synchronizes encrypted snapshots from live managed profiles;
+5. backs up the current config if a change is needed;
 6. verifies that the file was not externally modified during the operation;
 7. atomically replaces the config and updates account metadata.
 
@@ -139,7 +139,7 @@ modal-cockpit current
 modal-cockpit list
 ```
 
-Optionally verify the active token through Modal:
+Optionally check the target with Modal first. If the check fails, the workspace ID is unavailable or it differs from the recorded ID, the previous profile remains active:
 
 ```bash
 modal-cockpit switch work --verify
@@ -188,7 +188,7 @@ modal-cockpit transfer personal work datasets checkpoints --verify --yes
 modal-cockpit transfer personal work --all-volumes --verify --yes
 ```
 
-A transfer can be interrupted and started again with the same command. modal-cockpit records what it has copied, so the next run copies only what is missing. A later run, after the source has changed, copies only new and changed files. Neither needs `--force`.
+Resume an interrupted transfer with the same command. Completed writes and unfinished attempts are recorded separately. The next run checks uncertain writes by SHA-256 even without `--verify`. If ownership cannot be confirmed, inspect the conflict instead of automatically adding `--force`. A dry run estimates work from metadata only: a content check can still stop the actual transfer.
 
 ### Two ways to copy
 
@@ -200,7 +200,7 @@ By default the data goes **through this computer**, a portion at a time: up to 1
 modal-cockpit transfer personal work my-volume --remote --verify --yes
 ```
 
-A function started in the destination account reads the source volume and writes into the destination volume, so no volume data passes through this computer and no local disk space is needed. In one measured migration a 9.4 GiB volume of 2,470 files was copied and verified in under five minutes. The price:
+A function in the destination account stages each batch on the container's temporary disk (up to 8 GiB or one larger file) before writing to the destination volume. No volume contents pass through this computer. The trade-offs:
 
 - the token of the source account is sent to Modal as a secret of a temporary app in the destination account. Use `--remote` between accounts you own, and create a new source token afterwards (`modal-cockpit login <alias>`) if anyone else can manage the destination workspace;
 - the function uses a few CPU-minutes of the destination account;
@@ -215,17 +215,18 @@ modal-cockpit transfer personal work my-volume --source-env main --dest-env main
 modal-cockpit transfer personal work my-volume --force --yes       # merge into a volume that already has other data
 modal-cockpit transfer personal work my-volume --no-resume --force --yes   # forget earlier runs and copy everything again
 modal-cockpit transfer personal work my-volume --dry-run --json
+modal-cockpit transfer personal work my-volume --verify-full --yes
 ```
 
 ### What to know
 
 - The destination volume is created if it does not exist, with the same VolumeFS version as the source.
 - Without `--force` the destination must be empty or hold only files that modal-cockpit copied there. `--force` overwrites files at the same paths and keeps every other destination file: it merges, it does not mirror.
-- The record of copied files is kept encrypted in `~/.modal-cockpit/transfers/`, one file per destination volume. A file counts as copied while the destination still has it with the recorded size and the source file has not changed. A destination file whose size changed is not overwritten without `--force`; an edit that keeps the size cannot be noticed, so do not edit copied files in the destination until the migration is finished. `--no-resume` ignores the record.
-- `--verify` reads every copied file back from the destination and compares its SHA-256 with what was read from the source. Files verified by an earlier run are not read again. A failed verification is repaired by running the command again; nothing is rolled back.
+- Encrypted records in `~/.modal-cockpit/transfers/` are keyed by both accounts, profiles, environments and volume names. `--no-resume` ignores them. Version 0.6 reads 0.5 records; older clients cannot resume a journal saved in the new format.
+- `--verify` reads copied files back and compares SHA-256. For earlier verified copies it trusts source size and modification time plus destination size. `--verify-full` instead rereads both sides, including apparently unchanged files. This costs extra I/O; identical files count as skipped. A changed source can update a confirmed copy, but unknown destination edits block replacement without `--force`.
 - When the copy ends, the destination is listed once more: a missing file or a wrong size is an error even without `--verify`.
 - Only regular files and directories are copied. Symlinks, FIFOs, sockets and unsafe paths (absolute, `..`) stop the transfer before anything is copied. Timestamps and permission bits are not preserved. Empty directories are recreated only by `--remote`.
-- A live volume is not copied as a snapshot. Stop the programs that write to it first.
+- Stop writers on **both** volumes first. Checks and writes are not one atomic operation. A transfer is not a snapshot and does not roll back earlier writes on failure.
 - Local staging holds plaintext while a portion is being copied. It is removed on exit, Ctrl-C, `SIGTERM` and `SIGHUP`; after `SIGKILL` or a power loss `doctor` reports what is left. Free disk space is checked before the copy starts.
 - `transfer` and `compare` need the Modal CLI: they run small helper scripts with its Python interpreter, which is read from the `modal` executable. Set `MODAL_COCKPIT_MODAL_PYTHON` to another Python that can import `modal` if it cannot be found. Tested against Modal 1.6.0, 1.6.4 and 1.7.0.
 - The source account must still be able to read the volume: transfer cannot bypass Modal billing or access restrictions. Legacy `modal.NetworkFileSystem` objects are not supported.
@@ -238,7 +239,7 @@ Volumes are not everything an account holds. `compare` lists what the source acc
 modal-cockpit compare personal work
 ```
 
-It compares volumes (file by file, by path and size), secrets, deployed apps and environments, changes nothing, and exits with `1` while something is missing (`--json` for scripts). Modal does not reveal secret values, so secrets have to be created again by hand, and apps have to be deployed from their source code:
+It compares volumes (paths, sizes and VolumeFS versions when available), secrets, deployed apps and environments. Missing resources or a known version mismatch give exit code `1`. Copying into an existing volume cannot change its version. `compare` and `transfer --dry-run` use a temporary config and do not repair or sync local profiles. Modal does not reveal secret values, so secrets have to be created again by hand, and apps have to be deployed from their source code:
 
 ```bash
 modal-cockpit exec work -- modal secret create my-secret KEY=value

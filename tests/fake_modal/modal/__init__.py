@@ -216,6 +216,7 @@ class Volume:
             print(config, file=sys.stderr, flush=True)
             raise RuntimeError(config)
         directories = sorted({"/".join(name.split("/")[:depth]) for name in files for depth in range(1, name.count("/") + 1)})
+        directories = sorted(set(directories) | set(state.get("directories", {}).get(self.key, [])))
         entries = [FileEntry(name, FileEntryType.DIRECTORY, DEFAULT_MTIME, 0) for name in directories]
         entries += [
             FileEntry(name, FileEntryType.FILE, mtimes.get(name, DEFAULT_MTIME), len(_to_bytes(content)))
@@ -284,6 +285,11 @@ class Volume:
             path.relative_to(mount).as_posix(): path.read_bytes() for path in Path(mount).rglob("*") if path.is_file()
         }
         self._write(updates, force=True, op="commit")
+        state = _load()
+        directories = state.setdefault("directories", {})
+        created = {path.relative_to(mount).as_posix() for path in Path(mount).rglob("*") if path.is_dir()}
+        directories[self.key] = sorted(created | set(directories.get(self.key, [])))
+        _save(state)
 
 
 class _Function:

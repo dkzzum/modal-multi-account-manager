@@ -18,6 +18,7 @@ import re
 import secrets
 import subprocess
 import textwrap
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
@@ -66,23 +67,24 @@ def scenario(accounts, tmp_path: Path):
 
     cockpit, source, destination = accounts
     volume = f"mc-live-{secrets.token_hex(4)}"
-    transfers = cockpit.store.root / "transfers"
-    states_before = set(transfers.glob("*")) if transfers.exists() else set()
     active_before = cockpit.current_status()["file_active_profile"]
     staged = []
     for index, (name, data) in enumerate(FILES.items()):
         local = tmp_path / f"{index:03d}"
         local.write_bytes(data)
         staged.append((name, local))
-    try:
+    def remove_test_volume(alias: str) -> None:
+        cockpit.modal.run(alias, ["volume", "delete", "--yes", "--allow-missing", volume], capture_output=True)
+
+    with ExitStack() as cleanup:
         cockpit.sdk.create_volume(source, volume)
+        cleanup.callback(remove_test_volume, source)
         cockpit.sdk.upload(source, volume, staged)
+        plan, state = cockpit.volumes.plan_volume(source, destination, volume)
+        assert plan.create_volume and not state.path.exists(), "test destination or migration record already exists"
+        cleanup.callback(state.path.unlink, missing_ok=True)
+        cleanup.callback(remove_test_volume, destination)
         yield cockpit, source, destination, volume
-    finally:
-        for alias in (source, destination):
-            cockpit.modal.run(alias, ["volume", "delete", "--yes", "--allow-missing", volume], capture_output=True)
-        for path in set(transfers.glob("*")) - states_before if transfers.exists() else ():
-            path.unlink()
     for alias in (source, destination):
         assert volume not in cockpit.list_volume_names(alias)
     assert cockpit.current_status()["file_active_profile"] == active_before
@@ -200,4 +202,6 @@ def test_volume_moves_inside_modal(scenario):
     assert contents(cockpit, source, volume) == EXPECTED
     again = cockpit.transfer_volume(source, destination, volume, remote=True, verify=True)
     assert (again["copied_files"], again["skipped_files"]) == (0, len(FILES))
+    full = cockpit.transfer_volume(source, destination, volume, remote=True, verify_full=True)
+    assert full["verified"] and full["copied_files"] == 0 and full["skipped_files"] == len(FILES)
     assert volume in cockpit.compare(source, destination)["volumes"]["same"]

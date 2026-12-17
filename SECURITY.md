@@ -26,6 +26,11 @@ The tool is designed to avoid printing secrets, use restrictive permissions,
 serialize writes, create encrypted backups, and write configuration files
 atomically.
 
+`switch --verify`, `compare` and `transfer --dry-run` give the Modal client a
+private temporary config containing only the selected profiles. These files are
+removed on exit. After an unclean shutdown, `doctor` reports leftover
+`profile-check-*` directories under the cockpit store.
+
 Volume transfer stages one portion of the copied data at a time in a temporary
 plaintext local directory. The directory is removed after a normal exit and on
 Ctrl-C, SIGTERM and SIGHUP, but plaintext remnants can remain after SIGKILL or a
@@ -37,6 +42,9 @@ source account to Modal as a secret of a temporary app in the destination accoun
 whoever can manage the destination workspace can read it while the app exists. It
 is never the default: use it between accounts you own and replace the source token
 afterwards if the destination workspace is shared.
+The function stages plaintext in the container's temporary directory before
+publishing a batch. Stop writers on both volumes: Modal does not provide an
+atomic compare-and-replace across the inventory, content check and write.
 
 The record of copied files (`~/.modal-cockpit/transfers/`) holds file paths, sizes
 and SHA-256 hashes of your volumes. It is encrypted with the local key like the

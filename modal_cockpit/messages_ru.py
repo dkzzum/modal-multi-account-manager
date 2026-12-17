@@ -1,6 +1,10 @@
 """Russian translations, keyed by the English message used in the code."""
 
 MESSAGES: dict[str, str] = {
+    "destination file {path!r} changed; use --force to overwrite": "целевой файл {path!r} изменён; для перезаписи нужен --force",
+    "unsupported entries in the destination: {names}": "неподдерживаемые объекты в целевом томе: {names}",
+    "recheck SHA-256 on both sides, including earlier copies": "заново сверить SHA-256 с обеих сторон, включая ранее перенесённые файлы",
+    "  of these, {count} require a content check before replacement": "  из них требуют сверки содержимого перед заменой: {count}",
     # atomic.py
     "failed to write {path} atomically: {exc}": "не удалось атомарно записать {path}: {exc}",
     "fcntl is unavailable: modal-cockpit supports POSIX systems only": "fcntl недоступен: modal-cockpit поддерживает только POSIX-системы",
@@ -297,6 +301,7 @@ MESSAGES: dict[str, str] = {
     "  missing in {destination}: {names}": "  нет в {destination}: {names}",
     "  incomplete in {destination}: {item}; {missing} files missing, {different} files of another size": "  неполный в {destination}: {item}; не хватает файлов: {missing}, другого размера: {different}",
     "  same in both: {item}": "  совпадает в обоих: {item}",
+    "  {name}: VolumeFS v{source} -> v{destination}; use a new destination volume to preserve the version": "  {name}: VolumeFS v{source} -> v{destination}; для сохранения версии выберите новый целевой том",
     "  in both: {names}": "  есть в обоих: {names}",
     "  nothing in {source}": "  в {source} ничего нет",
     "  copy them with: modal-cockpit transfer {source} {destination} {names}": "  скопировать: modal-cockpit transfer {source} {destination} {names}",
@@ -329,8 +334,9 @@ MESSAGES: dict[str, str] = {
     "the modal-cockpit on PATH ({path}) is version {other}, but this one is {version}; scripts and agents will run the other one": "modal-cockpit в PATH ({path}) имеет версию {other}, а этот — {version}; скрипты и агенты запустят другую версию",
     "verify: {message}": "verify: {message}",
     "verify: Modal accepts the credentials (workspace: {workspace})": "verify: Modal принимает credentials (workspace: {workspace})",
-    "verify: Modal accepts the credentials": "verify: Modal принимает credentials",
+    "verify: Modal did not report a workspace ID": "verify: Modal не вернул идентификатор workspace",
+    "Modal config changed during verification; retry the switch": "Конфиг Modal изменился во время проверки; повторите переключение",
     "verify: the credentials belong to workspace {current}, but account {alias!r} was {recorded}; if that is intended, accept it with `modal-cockpit capture {alias} --profile {profile}`": "verify: credentials принадлежат workspace {current}, а аккаунт {alias!r} был {recorded}; если так и задумано, примите это командой `modal-cockpit capture {alias} --profile {profile}`",
-    "ask Modal whether the credentials work after switching": "после переключения спросить Modal, работают ли credentials",
+    "verify the target workspace before switching": "проверить целевой workspace до переключения",
     "also ask Modal whether each account's credentials work and which workspace they belong to": "также спросить Modal, работают ли credentials каждого аккаунта и какому workspace они принадлежат",
 }

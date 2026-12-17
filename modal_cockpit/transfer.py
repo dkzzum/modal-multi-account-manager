@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -42,7 +43,9 @@ class PlannedFile:
     overwrite: bool = False
     """The destination already has a file at this path."""
     known_sha256: str | None = None
-    """Hash recorded by an earlier run; the copy is kept when the destination still has that content."""
+    """Expected content of this source revision, if already read."""
+    allowed: tuple[str, ...] = ()
+    """Destination hashes we can replace. An empty tuple on overwrite means explicit --force."""
 
 
 @dataclass
@@ -61,6 +64,9 @@ class TransferPlan:
     total_files: int
     total_bytes: int
     directories: list[str]
+    expected: dict[str, int]
+    missing_directories: list[str]
+    verify_full: bool = False
     copy: list[PlannedFile] = field(default_factory=list)
     skipped_files: int = 0
     skipped_bytes: int = 0
@@ -91,6 +97,7 @@ class TransferPlan:
             "directories": len(self.directories),
             "copy_files": len(self.copy),
             "copy_bytes": self.copy_bytes,
+            "check_files": sum(bool(item.allowed) for item in self.copy),
             "skipped_files": self.skipped_files,
             "skipped_bytes": self.skipped_bytes,
             "conflicting_files": len(self.conflicts),
@@ -103,9 +110,8 @@ class TransferPlan:
 class TransferState:
     """What modal-cockpit has copied into one destination volume, kept encrypted in the store.
 
-    It lets an interrupted transfer continue and tells the files modal-cockpit wrote from files that
-    were already in the destination. An entry is ``pending`` from the moment a copy is started until
-    it is confirmed.
+    Keep in-flight writes separate: even a fully staged batch is not proof of a successful upload.
+    After a crash the destination may still hold the previous confirmed revision.
     """
 
     def __init__(self, store: Store, identity: dict[str, Any]):
@@ -114,7 +120,7 @@ class TransferState:
         digest = hashlib.sha256(canonical_json_bytes(identity)).hexdigest()
         self.path = store.root / "transfers" / f"{digest[:32]}.mctransfer"
         self.files: dict[str, dict[str, Any]] = {}
-        self.changed = False
+        self.attempts: dict[str, dict[str, Any]] = {}
 
     def load(self) -> None:
         if not self.path.exists():
@@ -130,36 +136,53 @@ class TransferState:
                 )
             ) from exc
         files = payload.get("files") if isinstance(payload, dict) else None
-        if not isinstance(files, dict) or payload.get("schema_version") != 1 or payload.get("transfer") != self.identity:
+        if (
+            not isinstance(files, dict)
+            or payload.get("schema_version") not in (1, 2)
+            or not isinstance(payload.get("attempts", {}), dict)
+            or payload.get("transfer") != self.identity
+        ):
             raise CockpitError(
                 tr(
                     "transfer state {path} has an unexpected format; remove the file or pass --no-resume to start over",
                     path=self.path,
                 )
             )
-        self.files = {
-            path: entry
-            for path, entry in files.items()
-            if isinstance(path, str) and isinstance(entry, dict) and isinstance(entry.get("size"), int)
-        }
+        for entries, target in ((files, self.files), (payload.get("attempts", {}), self.attempts)):
+            for path, entry in entries.items():
+                if not isinstance(entry, dict) or not isinstance(entry.get("size"), int):
+                    continue
+                if not re.fullmatch("[0-9a-f]{64}", str(entry.get("sha256"))):
+                    continue  # 0.5 marked even files never read as pending.
+                if payload["schema_version"] == 1:
+                    if entry.pop("pending", False):
+                        self.attempts[path] = entry
+                        continue
+                    entry["status"] = "verified" if entry.pop("verified", False) else "uploaded"
+                target[path] = entry
 
     def save(self) -> None:
         ensure_private_dir(self.path.parent)
-        payload = {"schema_version": 1, "transfer": self.identity, "updated_at": utc_now(), "files": self.files}
+        payload = {
+            "schema_version": 2, "transfer": self.identity, "updated_at": utc_now(),
+            "files": self.files, "attempts": self.attempts,
+        }
         write_text_atomic(self.path, self.store.cipher.encrypt(STATE_KIND, canonical_json_bytes(payload)), mode=0o600)
-        self.changed = False
 
-    def owns(self, path: str, destination_size: int) -> bool:
-        """True when the destination file at ``path`` was written by modal-cockpit and not changed since."""
-
-        entry = self.files.get(path)
-        return entry is not None and (bool(entry.get("pending")) or entry["size"] == destination_size)
-
-    def start(self, item: PlannedFile) -> None:
-        self.files[item.path] = {"size": item.size, "mtime": item.mtime, "sha256": None, "verified": False, "pending": True}
+    def start(self, item: PlannedFile, sha256: str) -> None:
+        self.attempts[item.path] = {"size": item.size, "mtime": item.mtime, "sha256": sha256}
 
     def finish(self, item: PlannedFile, sha256: str, *, verified: bool) -> None:
-        self.files[item.path] = {"size": item.size, "mtime": item.mtime, "sha256": sha256, "verified": verified, "pending": False}
+        self.attempts.pop(item.path, None)
+        self.files[item.path] = {
+            "size": item.size, "mtime": item.mtime, "sha256": sha256,
+            "status": "verified" if verified else "uploaded",
+        }
+
+    def failed(self, item: PlannedFile, observed: tuple[int, str]) -> None:
+        # The upload succeeded but its immediate read-back differed. Only this exact copy is repairable.
+        self.attempts.pop(item.path, None)
+        self.files[item.path] = {"size": observed[0], "sha256": observed[1], "status": "failed"}
 
 
 def batches(files: Sequence[PlannedFile], max_bytes: int, max_files: int) -> Iterator[list[PlannedFile]]:
@@ -309,6 +332,7 @@ class VolumeTransfer:
         source_environment: str | None = None,
         destination_environment: str | None = None,
         verify: bool = False,
+        verify_full: bool = False,
         remote: bool = False,
         resume: bool = True,
     ) -> tuple[TransferPlan, TransferState]:
@@ -337,6 +361,8 @@ class VolumeTransfer:
             if exists
             else Inventory()
         )
+        if destination.other:
+            raise CockpitError(tr("unsupported entries in the destination: {names}", names=self._quote_names(sorted(destination.other))))
         accounts = self.sdk.cli.accounts
         state = TransferState(
             self.store,
@@ -367,30 +393,38 @@ class VolumeTransfer:
             total_files=len(source.files),
             total_bytes=source.bytes,
             directories=sorted(source.directories),
+            missing_directories=sorted(source.directories - destination.directories),
+            expected={path: item.size for path, item in source.files.items()},
+            verify_full=verify_full,
         )
         for path, item in sorted(source.files.items()):
             existing = destination.files.get(path)
             entry = state.files.get(path)
             if existing is None:
                 plan.copy.append(PlannedFile(path, item.size, item.mtime))
-            elif not state.owns(path, existing.size):
+                continue
+            attempt = state.attempts.get(path)
+            candidates = [record for record in (attempt, entry) if record and record["size"] == existing.size]
+            if not candidates:
                 plan.conflicts.append(path)
                 plan.copy.append(PlannedFile(path, item.size, item.mtime, overwrite=True))
-            elif entry is None or existing.size != item.size or entry["size"] != item.size or entry.get("mtime") != item.mtime:
-                # Our own copy is incomplete or the source file has changed since: copy it again.
-                plan.copy.append(PlannedFile(path, item.size, item.mtime, overwrite=True))
-            elif verify and not entry.get("verified"):
-                # Copied by an interrupted or unverified run: read it back, copy again only if it differs.
-                plan.copy.append(PlannedFile(path, item.size, item.mtime, overwrite=True, known_sha256=entry.get("sha256")))
-            else:
-                if entry.get("pending"):
-                    # An interrupted run did finish this file: it is complete in the destination.
-                    entry["pending"] = False
-                    state.changed = True
+                continue
+            current = next((
+                record for record in candidates
+                if record["size"] == item.size and record.get("mtime") == item.mtime and record.get("status") != "failed"
+            ), None)
+            if not verify_full and not attempt and current and (not verify or current["status"] == "verified"):
                 plan.skipped_files += 1
                 plan.skipped_bytes += item.size
+                continue
+            plan.copy.append(PlannedFile(
+                path, item.size, item.mtime, overwrite=True,
+                known_sha256=current["sha256"] if current and not verify_full else None,
+                allowed=() if force else tuple(record["sha256"] for record in candidates),
+            ))
         plan.foreign = sorted(
-            path for path, item in destination.files.items() if path not in source.files and not state.owns(path, item.size)
+            path for path, item in destination.files.items()
+            if path not in source.files and state.files.get(path, {}).get("size") != item.size
         )
         if not remote:
             groups = batches(plan.copy, self.local_batch_bytes, self.local_batch_files)
@@ -410,6 +444,15 @@ class VolumeTransfer:
                 )
             )
 
+    @contextmanager
+    def _transfer_lock(self, dry_run: bool) -> Iterator[None]:
+        if dry_run:
+            yield
+            return
+        self.store.ensure_layout()
+        with exclusive_lock(self.store.root / "modal-cockpit-transfer.lock"):
+            yield
+
     def transfer_volume(
         self,
         source_alias: str,
@@ -422,12 +465,12 @@ class VolumeTransfer:
         source_environment: str | None = None,
         destination_environment: str | None = None,
         verify: bool = False,
+        verify_full: bool = False,
         remote: bool = False,
         resume: bool = True,
         dry_run: bool = False,
     ) -> dict[str, Any]:
-        self.store.ensure_layout()
-        with exclusive_lock(self.store.root / "modal-cockpit-transfer.lock"):
+        with self._transfer_lock(dry_run):
             plan, state = self.plan_volume(
                 source_alias,
                 destination_alias,
@@ -437,13 +480,14 @@ class VolumeTransfer:
                 source_environment=source_environment,
                 destination_environment=destination_environment,
                 verify=verify,
+                verify_full=verify_full,
                 remote=remote,
                 resume=resume,
             )
             if dry_run:
                 return {**plan.summary(), "dry_run": True}
             self._require_unblocked(plan, force)
-            return self._execute(plan, state, force=force, staging_parent=staging_parent, verify=verify)
+            return self._execute(plan, state, force=force, staging_parent=staging_parent, verify=verify or verify_full)
 
     def transfer_volumes(
         self,
@@ -456,14 +500,14 @@ class VolumeTransfer:
         source_environment: str | None = None,
         destination_environment: str | None = None,
         verify: bool = False,
+        verify_full: bool = False,
         remote: bool = False,
         resume: bool = True,
         dry_run: bool = False,
     ) -> list[dict[str, Any]]:
         """Copy several volumes, or every volume of the source account when ``volumes`` is None."""
 
-        self.store.ensure_layout()
-        with exclusive_lock(self.store.root / "modal-cockpit-transfer.lock"):
+        with self._transfer_lock(dry_run):
             if volumes is None:
                 names = self.sdk.list_volume_names(source_alias, environment=source_environment)
             else:
@@ -488,6 +532,7 @@ class VolumeTransfer:
                     source_environment=source_environment,
                     destination_environment=destination_environment,
                     verify=verify,
+                    verify_full=verify_full,
                     remote=remote,
                     resume=resume,
                 )
@@ -497,10 +542,13 @@ class VolumeTransfer:
                 return [{**plan.summary(), "dry_run": True} for plan, _state in planned]
             for plan, _state in planned:
                 self._require_unblocked(plan, force)
+            if planned and not remote:
+                peak = max(plan.staging_bytes for plan, _ in planned)
+                self._check_space(self._staging_parent(staging_parent), peak)
             results: list[dict[str, Any]] = []
             for plan, state in planned:
                 try:
-                    results.append(self._execute(plan, state, force=force, staging_parent=staging_parent, verify=verify))
+                    results.append(self._execute(plan, state, force=force, staging_parent=staging_parent, verify=verify or verify_full))
                 except CockpitError as exc:
                     completed = ", ".join(item["source_volume"] for item in results) or "(none)"
                     raise CockpitError(
@@ -516,6 +564,21 @@ class VolumeTransfer:
                     ) from exc
             return results
 
+    @staticmethod
+    def _check_space(parent: Path, size: int) -> None:
+        if not size:
+            return
+        free = shutil.disk_usage(parent).free
+        needed = size + size // 20 + (64 << 20)
+        if free < needed:
+            raise CockpitError(
+                tr(
+                    "not enough free space for staging in {parent}: {needed} needed, {free} free; choose "
+                    "another disk with --staging-dir or use --remote",
+                    parent=parent, needed=format_size(needed), free=format_size(free),
+                )
+            )
+
     def _execute(
         self,
         plan: TransferPlan,
@@ -526,20 +589,9 @@ class VolumeTransfer:
         verify: bool,
     ) -> dict[str, Any]:
         remote = plan.mode == "remote"
-        parent = self._staging_parent(staging_parent)
-        if not remote and plan.staging_bytes:
-            free = shutil.disk_usage(parent).free
-            needed = plan.staging_bytes + plan.staging_bytes // 20 + (64 << 20)
-            if free < needed:
-                raise CockpitError(
-                    tr(
-                        "not enough free space for staging in {parent}: {needed} needed, {free} free; choose "
-                        "another disk with --staging-dir or use --remote",
-                        parent=parent,
-                        needed=format_size(needed),
-                        free=format_size(free),
-                    )
-                )
+        parent = self._staging_parent(None if remote else staging_parent)
+        if not remote:
+            self._check_space(parent, plan.staging_bytes)
         source_token = None
         if remote:
             source_token = self.sdk.cli.accounts.account_token(plan.source_account)
@@ -570,10 +622,7 @@ class VolumeTransfer:
                     environment=plan.destination_environment,
                     fs_version=plan.fs_version,
                 )
-            if plan.copy:
-                for item in plan.copy:
-                    state.start(item)
-                state.save()
+            if plan.copy or (remote and plan.missing_directories):
                 if remote:
                     assert source_token is not None
                     self._copy_remote(plan, state, source_token, verify=verify)
@@ -584,8 +633,10 @@ class VolumeTransfer:
             final = self.sdk.inventory(
                 plan.destination_account, plan.destination_volume, environment=plan.destination_environment
             )
-            expected = {item.path: item.size for item in plan.copy}
+            expected = plan.expected
             wrong = sorted(path for path, size in expected.items() if path not in final.files or final.files[path].size != size)
+            if remote:
+                wrong.extend(sorted(set(plan.directories) - final.directories))
             if wrong:
                 raise CockpitError(
                     tr(
@@ -604,8 +655,6 @@ class VolumeTransfer:
                             names=self._quote_names(unexpected),
                         )
                     )
-            if state.changed:
-                state.save()
             return {
                 "source_account": plan.source_account,
                 "destination_account": plan.destination_account,
@@ -616,8 +665,8 @@ class VolumeTransfer:
                 "files": plan.total_files,
                 "directories": len(plan.directories),
                 "bytes": plan.total_bytes,
-                "copied_files": len(plan.copy),
-                "copied_bytes": plan.copy_bytes,
+                "copied_files": plan.total_files - plan.skipped_files,
+                "copied_bytes": plan.total_bytes - plan.skipped_bytes,
                 "skipped_files": plan.skipped_files,
                 "skipped_bytes": plan.skipped_bytes,
                 "verified": verify,
@@ -635,6 +684,57 @@ class VolumeTransfer:
             )
         )
 
+    @staticmethod
+    def _kept(plan: TransferPlan, state: TransferState, item: PlannedFile, digest: str) -> None:
+        state.finish(item, digest, verified=True)
+        plan.skipped_files += 1
+        plan.skipped_bytes += item.size
+
+    def _publish_local(
+        self, plan: TransferPlan, state: TransferState, files: list[tuple[PlannedFile, Path, str]], *, verify: bool,
+    ) -> None:
+        destination = (plan.destination_account, plan.destination_volume)
+        environment = plan.destination_environment
+        # Recheck previously owned files just before replacing them, including same-size edits.
+        checks = [item.path for item, _, _ in files if item.allowed or (item.overwrite and plan.verify_full)]
+        observed = dict(zip(checks, self.sdk.hash(*destination, checks, environment=environment), strict=True)) if checks else {}
+        writes = []
+        for item, local, digest in files:
+            previous = observed.get(item.path)
+            if item.allowed and (previous is None or previous[1] not in item.allowed):
+                raise CockpitError(tr("destination file {path!r} changed; use --force to overwrite", path=item.path))
+            if previous == (item.size, digest):
+                self._kept(plan, state, item, digest)
+            else:
+                writes.append((item, local, digest))
+
+        # Modal applies force to the entire upload, never mix new paths and replacements.
+        for overwrite in (True, False):
+            group = [(item, local, digest) for item, local, digest in writes if item.overwrite == overwrite]
+            if not group:
+                continue
+            for item, _, digest in group:
+                state.start(item, digest)
+            state.save()
+            self.sdk.upload(
+                *destination, [(item.path, local) for item, local, _ in group],
+                environment=environment, force=overwrite,
+            )
+            different = []
+            if verify:
+                hashes = self.sdk.hash(*destination, [item.path for item, _, _ in group], environment=environment)
+            for index, (item, _, digest) in enumerate(group):
+                if verify and hashes[index] != (item.size, digest):
+                    state.failed(item, hashes[index])
+                    different.append(item.path)
+                else:
+                    state.finish(item, digest, verified=verify)
+            state.save()
+            if different:
+                raise self._verification_failed(different)
+        if observed and not writes:
+            state.save()
+
     def _copy_local(self, plan: TransferPlan, state: TransferState, parent: Path, *, verify: bool) -> None:
         """Download a bounded portion, upload it, read it back when asked, delete it, repeat."""
 
@@ -647,13 +747,17 @@ class VolumeTransfer:
             for group in batches(plan.copy, self.local_batch_bytes, self.local_batch_files):
                 # Files copied by an earlier run are kept when the destination still has the recorded content.
                 recheck = [item for item in group if item.known_sha256]
+                kept = set()
                 if recheck:
                     read_back = self.sdk.hash(*destination, [item.path for item in recheck], environment=plan.destination_environment)
                     for item, (size, digest) in zip(recheck, read_back, strict=True):
                         if (size, digest) == (item.size, item.known_sha256):
-                            state.finish(item, digest, verified=True)
+                            self._kept(plan, state, item, digest)
+                            kept.add(item.path)
+                        elif item.allowed and digest not in item.allowed:
+                            raise CockpitError(tr("destination file {path!r} changed; use --force to overwrite", path=item.path))
                     state.save()
-                todo = [item for item in group if not (item.known_sha256 and state.files[item.path].get("verified"))]
+                todo = [item for item in group if item.path not in kept]
                 staged = [(item.path, staging / f"{index:06d}") for index, item in enumerate(todo)]
                 try:
                     if todo:
@@ -672,33 +776,11 @@ class VolumeTransfer:
                                     names=self._quote_names(changed),
                                 )
                             )
-                        # The hash is recorded before the upload, so a run interrupted right after it can
-                        # confirm these files by reading them back and need not copy them again.
-                        for item, (_size, digest) in zip(todo, downloaded, strict=True):
-                            state.files[item.path]["sha256"] = digest
-                        state.save()
-                        self.sdk.upload(
-                            *destination,
-                            staged,
-                            environment=plan.destination_environment,
-                            force=any(item.overwrite for item in todo),
-                        )
-                        if verify:
-                            # Until the read-back matches, the files stay marked as an unfinished copy of
-                            # ours, so a failed verification is repaired by simply running again.
-                            read_back = self.sdk.hash(
-                                *destination, [item.path for item in todo], environment=plan.destination_environment
-                            )
-                            different = [
-                                item.path
-                                for item, original, copy in zip(todo, downloaded, read_back, strict=True)
-                                if original != copy
-                            ]
-                            if different:
-                                raise self._verification_failed(different)
-                        for item, (_size, digest) in zip(todo, downloaded, strict=True):
-                            state.finish(item, digest, verified=verify)
-                        state.save()
+                        files = [
+                            (item, local, digest)
+                            for item, (_, local), (_, digest) in zip(todo, staged, downloaded, strict=True)
+                        ]
+                        self._publish_local(plan, state, files, verify=verify)
                 finally:
                     for _path, local in staged:
                         local.unlink(missing_ok=True)
@@ -710,7 +792,7 @@ class VolumeTransfer:
     def _copy_remote(self, plan: TransferPlan, state: TransferState, source_token: tuple[str, str], *, verify: bool) -> None:
         """Run a function in the destination account that reads the source volume with the source token."""
 
-        groups = list(batches(plan.copy, self.remote_batch_bytes, self.remote_batch_files))
+        groups = list(batches(plan.copy, self.remote_batch_bytes, self.remote_batch_files)) or [[]]
         request = {
             "op": "copy",
             "app_name": REMOTE_APP_NAME,
@@ -720,24 +802,38 @@ class VolumeTransfer:
             "destination_volume": plan.destination_volume,
             "destination_environment": plan.destination_environment,
             "verify": verify,
-            "directories": plan.directories,
+            "verify_full": plan.verify_full,
+            "directories": plan.missing_directories,
             "batches": [
-                [{"path": item.path, "size": item.size, "sha256": item.known_sha256} for item in group] for group in groups
+                [
+                    {"path": item.path, "size": item.size, "sha256": item.known_sha256,
+                     "overwrite": item.overwrite, "allowed": item.allowed}
+                    for item in group
+                ] for group in groups
             ],
         }
         progress = ProgressLine(plan, self.report)
         totals = {"files": 0, "base": 0}
         received: dict[int, dict[int, dict[str, Any]]] = {}
+        completed: set[int] = set()
         problems: dict[str, list[str]] = {"size": [], "hash": []}
 
         def on_event(event: dict[str, Any]) -> None:
             kind = event.get("type")
             if kind == "progress":
                 progress(totals["files"], totals["base"] + int(event["bytes"]))
+            elif kind == "prepared":
+                group = groups[int(event["batch"])]
+                for position, digest in event["files"]:
+                    state.start(group[position], digest)
+                state.save()
             elif kind == "file":
                 received.setdefault(int(event["batch"]), {})[int(event["index"])] = event
             elif kind == "batch":
                 index = int(event["index"])
+                if index in completed or not 0 <= index < len(groups):
+                    raise CockpitError(tr("the Modal SDK helper returned malformed output during {operation}", operation="copy"))
+                completed.add(index)
                 group = groups[index]
                 results = received.pop(index, {})
                 for position, item in enumerate(group):
@@ -746,20 +842,27 @@ class VolumeTransfer:
                         problems["size"].append(item.path)
                     elif verify and result.get("verified") is not True:
                         problems["hash"].append(item.path)
+                        if result.get("observed"):
+                            state.failed(item, tuple(result["observed"]))
+                    elif not result["copied"]:
+                        self._kept(plan, state, item, result["sha256"])
                     else:
                         state.finish(item, str(result["sha256"]), verified=verify)
-                state.save()
+                if group:
+                    state.save()
                 totals["files"] += len(group)
                 totals["base"] += sum(item.size for item in group)
                 progress(totals["files"], totals["base"])
 
-        self.sdk.call(
+        outcome = self.sdk.call(
             plan.destination_account,
             request,
             script="remote_copy.py",
             on_event=on_event,
             extra_secrets=source_token,
         )
+        if len(completed) != len(groups) or outcome.get("files") != len(plan.copy):
+            raise CockpitError(tr("the Modal SDK helper returned malformed output during {operation}", operation="copy"))
         progress(totals["files"], totals["base"], final=True)
         if problems["size"]:
             raise CockpitError(

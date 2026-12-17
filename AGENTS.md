@@ -155,9 +155,9 @@ overwriting or merging destination files in the current conversation. If a trans
 stops because the destination has data that modal-cockpit did not copy, do not retry
 with `--force` on your own; report it and ask what to do.
 
-If a transfer is interrupted or fails, run the same command again: it continues
-where it stopped and needs no `--force`. Do not delete the destination volume or the
-files in `~/.modal-cockpit/transfers` to "start clean".
+After an interruption, retry the same command. An uncertain write is checked
+against its recorded content. If the check reports a conflict, stop and ask the
+user. Keep the destination and the files in `~/.modal-cockpit/transfers`.
 
 A transfer copies, it does not mirror or delete:
 
@@ -165,14 +165,14 @@ A transfer copies, it does not mirror or delete:
 - destination-only files remain after a `--force` merge;
 - an interrupted copy leaves a partial destination volume, which the next run
   completes;
-- `--verify` reads copied files back from the destination and compares SHA-256; a
-  failed verification is repaired by running the command again, nothing is rolled
-  back;
+- `--verify` compares SHA-256 for newly copied and previously unverified files;
+  `--verify-full` rereads even previously verified files on both sides. Confirm
+  the extra traffic and compute cost before a full recheck;
 - symlinks, FIFOs, sockets and unsafe paths stop the transfer before anything is
   copied; only regular files and directories are accepted;
 - timestamps and permission bits are not preserved; empty directories are recreated
   only by `--remote`;
-- a live volume is not copied as a snapshot: writers must be stopped first.
+- a live volume is not a snapshot: stop writers on both sides first.
 
 Never delete the source volume or otherwise "clean up" the source account after a
 transfer. Even after successful verification, deletion is a separate destructive

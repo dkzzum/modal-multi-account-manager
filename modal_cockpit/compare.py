@@ -52,20 +52,26 @@ def compare_accounts(
         return _sides(*found)
 
     names = [cockpit.sdk.list_volume_names(alias, environment=environment) for alias, environment in sides]
-    volumes: dict[str, Any] = {**_sides(*names), "different": []}
+    volumes: dict[str, Any] = {**_sides(*names), "different": [], "fs_versions": {}, "fs_mismatch": []}
     sizes: dict[str, dict[str, int]] = {}
     for name in sorted(set(names[0])):
         source = cockpit.sdk.inventory(source_alias, name, environment=source_environment)
         sizes[name] = {"files": len(source.files), "bytes": source.bytes}
+        volumes["fs_versions"][name] = {"source": source.fs_version, "destination": None}
         if name not in names[1]:
             continue
         destination = cockpit.sdk.inventory(destination_alias, name, environment=destination_environment)
+        volumes["fs_versions"][name]["destination"] = destination.fs_version
+        mismatch = None not in (source.fs_version, destination.fs_version) and source.fs_version != destination.fs_version
+        if mismatch:
+            volumes["fs_mismatch"].append(name)
         missing = [path for path in source.files if path not in destination.files]
         different = [
             path for path, item in source.files.items() if path in destination.files and destination.files[path].size != item.size
         ]
-        if missing or different:
+        if missing or different or mismatch:
             volumes["same"].remove(name)
+        if missing or different:
             volumes["different"].append({"name": name, "missing_files": len(missing), "different_files": len(different)})
     volumes["source"] = sizes
 
@@ -78,6 +84,7 @@ def compare_accounts(
         "environments": listing(["environment", "list"], "name"),
     }
     report["ready"] = not (
-        volumes["missing"] or volumes["different"] or any(report[kind]["missing"] for kind in ("secrets", "apps", "environments"))
+        volumes["missing"] or volumes["different"] or volumes["fs_mismatch"]
+        or any(report[kind]["missing"] for kind in ("secrets", "apps", "environments"))
     )
     return report

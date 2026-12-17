@@ -6,7 +6,8 @@ import os
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -20,7 +21,7 @@ from .doctor import run_doctor
 from .errors import CockpitError, ConfigError, ExternalCommandError, StoreError
 from .i18n import tr
 from .isolation import CREDENTIAL_ENV_VARS, isolated_environment
-from .modal_cli import ModalCli
+from .modal_cli import ModalCli, TokenInfo
 from .modal_sdk import ModalSdk
 from .signals import wait_forwarding_signals
 from .store import Store, canonical_json_bytes, validate_name
@@ -56,6 +57,7 @@ class SwitchResult:
     changed: bool
     restored_missing_profile: bool
     synced_accounts: list[str]
+    verification: TokenInfo | None = None
 
 
 class ModalCockpit:
@@ -65,6 +67,7 @@ class ModalCockpit:
         self.modal = ModalCli(self)
         self.sdk = ModalSdk(self.modal)
         self.volumes = VolumeTransfer(self.sdk, self.store)
+        self._prepared: dict[str, tuple[str, dict[str, Any]]] | None = None
 
     def _load_config(self) -> LoadedModalConfig:
         return load_modal_config(self.config_path)
@@ -349,7 +352,54 @@ class ModalCockpit:
             reason=f"before-add-{alias}",
         )
 
-    def switch(self, alias: str, *, force_snapshot: bool = False) -> SwitchResult:
+    @contextmanager
+    def _prepared_view(self, profiles: dict[str, tuple[str, dict[str, Any]]]) -> Iterator[ModalCockpit]:
+        """Give Modal only the resolved profiles, without repairing or syncing the user's config."""
+        doc = tomlkit.document()
+        for profile, section in profiles.values():
+            upsert_profile_section(doc, profile, section)
+        with tempfile.TemporaryDirectory(prefix="profile-check-", dir=self.store.root) as directory:
+            path = Path(directory) / "modal.toml"
+            write_text_atomic(path, render_toml(doc), mode=0o600)
+            view = ModalCockpit(self.store.root, path)
+            view._prepared = profiles
+            view.volumes.local_batch_bytes = self.volumes.local_batch_bytes
+            view.volumes.local_batch_files = self.volumes.local_batch_files
+            yield view
+
+    def _preview_profiles(self, *aliases: str) -> dict[str, tuple[str, dict[str, Any]]]:
+        cfg = self._load_config()
+        ensure_no_multiple_active(cfg.data)
+        index = self.store.load_index()
+        profiles = {}
+        for alias in aliases:
+            account = self.store.load_account(alias)
+            profile, section = account["modal_profile"], account["section"]
+            if profile in cfg.data:
+                section, _ = self._resolve_live_section(alias, section_without_active(cfg.data[profile]), section, index)
+            profiles[alias] = (profile, section)
+        return profiles
+
+    def _verify_candidate(self, alias: str, profile: str, section: dict[str, Any]) -> TokenInfo:
+        with self._prepared_view({alias: (profile, section)}) as view:
+            try:
+                info = view.modal.token_info(alias)
+            except CockpitError as exc:
+                raise ExternalCommandError(tr("verify: {message}", message=exc), exit_code=1) from exc
+        meta = self.store.load_index()["accounts"][alias]
+        if not info.workspace_id:
+            raise ExternalCommandError(tr("verify: Modal did not report a workspace ID"), exit_code=1)
+        if meta.get("workspace_id") and info.workspace_id != meta["workspace_id"]:
+            raise ExternalCommandError(
+                tr(
+                    "verify: the credentials belong to workspace {current}, but account {alias!r} was {recorded}; if "
+                    "that is intended, accept it with `modal-cockpit capture {alias} --profile {profile}`",
+                    current=info.workspace, alias=alias, recorded=meta.get("workspace"), profile=profile,
+                ), exit_code=1,
+            )
+        return info
+
+    def switch(self, alias: str, *, force_snapshot: bool = False, verify: bool = False) -> SwitchResult:
         alias = validate_name(alias, label=tr("account name"))
         with self.store.lock():
             account = self.store.load_account(alias)
@@ -357,7 +407,6 @@ class ModalCockpit:
             cfg = self._load_config()
             backup_id: str | None = None
 
-            synced = self._sync_managed_from_data_locked(cfg.data, exclude_alias=alias)
             restored_missing = modal_profile not in cfg.data
             store_target = True
             adopted_live = False
@@ -375,7 +424,12 @@ class ModalCockpit:
             set_only_active_profile(cfg.doc, modal_profile)
             new_text = render_toml(cfg.doc)
             new_data = validate_rendered_config(new_text, expected_active=modal_profile)
+            candidate = section_without_active(new_data[modal_profile])
+            verification = self._verify_candidate(alias, modal_profile, candidate) if verify else None
             changed = new_text != cfg.text
+            if verify and not changed and self._load_config().text != cfg.text:
+                raise ConfigError(tr("Modal config changed during verification; retry the switch"))
+            synced = self._sync_managed_from_data_locked(cfg.data, exclude_alias=alias)
             if changed:
                 backup_id = self._backup_if_exists(cfg, f"before-switch-{alias}")
                 self._write_config_transaction(cfg, new_text)
@@ -383,11 +437,13 @@ class ModalCockpit:
             self.store.save_account(
                 alias,
                 modal_profile,
-                section_without_active(new_data[modal_profile]) if store_target else account["section"],
+                candidate if store_target else account["section"],
                 mark_switched=True,
             )
             self.store.set_current_account(alias)
             self._clear_restore_protection([alias])
+            if verification:
+                self._record_online_locked(alias, verification)
             if adopted_live and alias not in synced:
                 synced.append(alias)
             return SwitchResult(
@@ -397,12 +453,17 @@ class ModalCockpit:
                 changed=changed,
                 restored_missing_profile=restored_missing,
                 synced_accounts=synced,
+                verification=verification,
             )
 
     def ensure_profile_present(self, alias: str) -> bool:
         """Ensure the managed profile exists in Modal config without changing active profile."""
 
         alias = validate_name(alias, label=tr("account name"))
+        if self._prepared is not None:
+            if alias not in self._prepared:
+                raise StoreError(tr("account {alias!r} not found in modal-cockpit", alias=alias))
+            return False
         with self.store.lock():
             account = self.store.load_account(alias)
             modal_profile = account["modal_profile"]
@@ -602,14 +663,13 @@ class ModalCockpit:
         }
 
     def build_exec_environment(self, alias: str, *, keep_credential_env: bool = False) -> dict[str, str]:
-        account = self.store.load_account(alias)
-        return isolated_environment(account["modal_profile"], self.config_path, keep_credential_env=keep_credential_env)
+        return isolated_environment(self.account_profile(alias), self.config_path, keep_credential_env=keep_credential_env)
 
     def account_secrets(self, alias: str) -> list[str]:
         """Credential values of an account, longest first, for redacting Modal CLI output."""
 
         try:
-            section = self.store.load_account(alias)["section"]
+            section = self._prepared[alias][1] if self._prepared is not None else self.store.load_account(alias)["section"]
         except CockpitError:
             section = {}
         return sorted(
@@ -628,23 +688,26 @@ class ModalCockpit:
 
         alias = validate_name(alias, label=tr("account name"))
         info = self.modal.token_info(alias)
-        expires_at = info.expires_at.isoformat(timespec="seconds").replace("+00:00", "Z") if info.expires_at else None
         with self.store.lock():
-            index = self.store.load_index()
-            meta = index["accounts"].get(alias)
-            if meta is None:
-                raise StoreError(tr("account {alias!r} not found in modal-cockpit", alias=alias))
-            recorded = meta.get("workspace")
-            changed = bool(info.workspace_id and meta.get("workspace_id") and meta["workspace_id"] != info.workspace_id)
-            if not changed and info.workspace_id:
-                meta.update(
-                    workspace=info.workspace,
-                    workspace_id=info.workspace_id,
-                    token_expires_at=expires_at,
-                    checked_token_id_sha256=meta.get("token_id_sha256"),
-                    checked_at=utc_now(),
-                )
-                self.store.save_index(index)
+            return self._record_online_locked(alias, info)
+
+    def _record_online_locked(self, alias: str, info: TokenInfo) -> dict[str, Any]:
+        expires_at = info.expires_at.isoformat(timespec="seconds").replace("+00:00", "Z") if info.expires_at else None
+        index = self.store.load_index()
+        meta = index["accounts"].get(alias)
+        if meta is None:
+            raise StoreError(tr("account {alias!r} not found in modal-cockpit", alias=alias))
+        recorded = meta.get("workspace")
+        changed = bool(info.workspace_id and meta.get("workspace_id") and meta["workspace_id"] != info.workspace_id)
+        if not changed and info.workspace_id:
+            meta.update(
+                workspace=info.workspace,
+                workspace_id=info.workspace_id,
+                token_expires_at=expires_at,
+                checked_token_id_sha256=meta.get("token_id_sha256"),
+                checked_at=utc_now(),
+            )
+            self.store.save_index(index)
         return {
             "alias": alias,
             "workspace": info.workspace,
@@ -655,6 +718,8 @@ class ModalCockpit:
         }
 
     def account_profile(self, alias: str) -> str:
+        if self._prepared is not None:
+            return self._prepared[alias][0]
         return self.store.load_account(alias)["modal_profile"]
 
     def account_token(self, alias: str) -> tuple[str, str] | None:
@@ -794,17 +859,24 @@ class ModalCockpit:
     def transfer_volume(self, source_alias: str, destination_alias: str, volume: str, **options: Any) -> dict[str, Any]:
         """Copy one volume to another account; see ``VolumeTransfer.transfer_volume`` for the options."""
 
+        if options.get("dry_run"):
+            with self._prepared_view(self._preview_profiles(source_alias, destination_alias)) as view:
+                return view.volumes.transfer_volume(source_alias, destination_alias, volume, **options)
         return self.volumes.transfer_volume(source_alias, destination_alias, volume, **options)
 
     def transfer_volumes(self, source_alias: str, destination_alias: str, **options: Any) -> list[dict[str, Any]]:
         """Copy several or all volumes; see ``VolumeTransfer.transfer_volumes`` for the options."""
 
+        if options.get("dry_run"):
+            with self._prepared_view(self._preview_profiles(source_alias, destination_alias)) as view:
+                return view.volumes.transfer_volumes(source_alias, destination_alias, **options)
         return self.volumes.transfer_volumes(source_alias, destination_alias, **options)
 
     def compare(self, source_alias: str, destination_alias: str, **options: Any) -> dict[str, Any]:
         """Report what the source account has that the destination lacks; see ``compare_accounts``."""
 
-        return compare_accounts(self, source_alias, destination_alias, **options)
+        with self._prepared_view(self._preview_profiles(source_alias, destination_alias)) as view:
+            return compare_accounts(view, source_alias, destination_alias, **options)
 
     def doctor(self, *, fix_permissions: bool = False, online: bool = False) -> list[dict[str, str]]:
         return run_doctor(self, fix_permissions=fix_permissions, online=online)

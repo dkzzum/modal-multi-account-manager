@@ -135,6 +135,34 @@ def test_environments_are_passed_to_modal(accounts, fake_modal):
     assert {record["environment"] for record in fake_modal.log("list_volumes")} == {"prod", "backup"}
 
 
+def test_same_files_do_not_hide_a_volume_version_mismatch(accounts, fake_modal, capsys):
+    data = {"data": {"a": "same"}}
+    fake_modal.write({**state({}, {}, data, data), "fs_versions": {"old:data": 2, "new:data": 1}})
+    assert main(run(accounts, "--json")) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["ready"] is False and result["volumes"]["same"] == []
+    assert result["volumes"]["fs_versions"]["data"] == {"source": 2, "destination": 1}
+    assert main(run(accounts)) == 1
+    report = capsys.readouterr().out
+    assert "VolumeFS v2 -> v1" in report and "copy them with" not in report
+
+
+def test_previews_do_not_restore_or_sync_live_profiles(accounts, fake_modal):
+    fake_modal.write(state({}, {}, {"data": {}, "extra": {}}, {}))
+    accounts.config_path.write_text(accounts.config_path.read_text().split("[new]")[0] + 'environment = "prod"\n')
+
+    def snapshot():
+        return {p: p.read_bytes() for p in accounts.store.root.rglob("*") if p.is_file()}
+
+    config = accounts.config_path.read_bytes()
+    before = snapshot()
+    assert not accounts.compare("old", "new")["ready"]
+    assert accounts.transfer_volume("old", "new", "data", dry_run=True)["create_volume"]
+    assert len(accounts.transfer_volumes("old", "new", dry_run=True)) == 2
+    assert accounts.config_path.read_bytes() == config and snapshot() == before
+    assert not list(accounts.store.root.glob("profile-check-*"))
+
+
 def test_same_account_and_unreadable_listings_are_errors(accounts, fake_modal):
     fake_modal.write(state({"secret": "not json"}, {}, {}, {}))
     with pytest.raises(CockpitError, match="two different accounts"):

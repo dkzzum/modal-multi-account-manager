@@ -20,8 +20,10 @@ import hashlib
 import json
 import os
 import queue
+import shutil
 import signal
 import sys
+import tempfile
 import threading
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
@@ -123,34 +125,44 @@ def copy_files(job: dict):
     files = job["files"]
     copied = [0]
 
-    def copy(item: dict) -> dict:
-        if item.get("sha256"):
-            # An earlier run copied this file. Keep it when the committed content is still the same.
-            try:
-                size, digest = hash_remote(destination, item["path"])
-            except Exception:  # noqa: BLE001 - not readable means not usable: copy it again
-                size, digest = -1, ""
-            if (size, digest) == (item["size"], item["sha256"]):
-                return {"size": size, "sha256": digest, "verified": True}
-        target = os.path.join(MOUNT, item["path"])
-        os.makedirs(os.path.dirname(target), exist_ok=True)
+    def stage(item: dict, local: str) -> dict:
+        previous = None
+        if item["overwrite"] and (item["allowed"] or item["sha256"] or job["verify_full"]):
+            previous = hash_remote(destination, item["path"])
+            if previous == (item["size"], item["sha256"]):
+                return {"size": previous[0], "sha256": previous[1], "verified": True, "copied": False}
+            if item["allowed"] and previous[1] not in item["allowed"]:
+                raise FileExistsError("destination file changed; use --force to overwrite")
         digest = hashlib.sha256()
         size = 0
-        with open(target, "wb") as handle:
+        with open(local, "wb") as handle:
             for chunk in source.read_file(item["path"]):
                 handle.write(chunk)
                 digest.update(chunk)
                 size += len(chunk)
                 copied[0] += len(chunk)
-        return {"size": size, "sha256": digest.hexdigest(), "verified": None}
+        if size != item["size"]:
+            raise ValueError(f"download of volume {job['source_volume']!r} is incomplete: sizes differ for {item['path']!r}")
+        same = previous == (size, digest.hexdigest())
+        return {"size": size, "sha256": digest.hexdigest(), "verified": True if same else None, "copied": not same}
 
     results: dict[int, dict] = {}
 
     def copy_one(index: int) -> None:
         try:
-            results[index] = copy(files[index])
+            results[index] = stage(files[index], os.path.join(scratch, str(index)))
         except Exception as exc:
             raise RuntimeError(f"{files[index]['path']!r}: {type(exc).__name__}: {exc}") from exc
+
+    def publish(index: int) -> None:
+        item = files[index]
+        target = os.path.join(MOUNT, item["path"])
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        if item["allowed"] and hash_remote(destination, item["path"])[1] not in item["allowed"]:
+            raise FileExistsError(f"destination file {item['path']!r} changed; use --force to overwrite")
+        mode = "wb" if item["overwrite"] else "xb"
+        with open(os.path.join(scratch, str(index)), "rb") as src, open(target, mode) as dst:
+            shutil.copyfileobj(src, dst, 1024 * 1024)
 
     def check(index: int) -> None:
         # Read the new file back through the Modal API, which serves what was committed.
@@ -158,11 +170,20 @@ def copy_files(job: dict):
         if result["verified"] is None:
             read_back = hash_remote(destination, files[index]["path"])
             result["verified"] = read_back == (result["size"], result["sha256"])
+            if not result["verified"]:
+                result["observed"] = read_back
 
-    with ThreadPoolExecutor(max_workers=int(job.get("concurrency") or 16)) as pool:
+    # Keep unfinished downloads off the auto-committing mount. Only expose a batch after
+    # all reads have succeeded and its intended contents have been sent to the journal.
+    with tempfile.TemporaryDirectory() as scratch, ThreadPoolExecutor(max_workers=int(job.get("concurrency") or 16)) as pool:
         try:
             yield from until_done([pool.submit(copy_one, index) for index in range(len(files))], copied)
-            yield from until_done([pool.submit(destination.commit)], copied)
+            writes = [i for i in range(len(files)) if results[i]["copied"]]
+            if writes:
+                yield {"type": "prepared", "files": [[i, results[i]["sha256"]] for i in writes]}
+                yield from until_done([pool.submit(publish, i) for i in writes], copied)
+            if writes or job.get("directories"):
+                yield from until_done([pool.submit(destination.commit)], copied)
             if job.get("verify"):
                 yield from until_done([pool.submit(check, index) for index in range(len(files))], copied)
         finally:
@@ -213,15 +234,15 @@ def main() -> int:
     try:
         common = {
             key: REQUEST.get(key)
-            for key in ("source_volume", "source_environment", "destination_volume", "destination_environment", "verify")
+            for key in ("source_volume", "source_environment", "destination_volume", "destination_environment", "verify", "verify_full")
         }
         done = 0
         with modal.enable_output(), app.run(environment_name=REQUEST.get("destination_environment") or None):
             for number, files in enumerate(REQUEST["batches"]):
                 job = {**common, "files": files, "directories": REQUEST.get("directories") if number == 0 else []}
                 for event in with_watchdog(copy_files.remote_gen(job)):
-                    if event["type"] == "file":
-                        emit("file", batch=number, **{key: value for key, value in event.items() if key != "type"})
+                    if event["type"] in ("file", "prepared"):
+                        emit(event["type"], batch=number, **{key: value for key, value in event.items() if key != "type"})
                     elif event["type"] == "progress":
                         emit("progress", bytes=event["bytes"])
                 emit("batch", index=number)

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
@@ -13,7 +12,7 @@ import pytest
 
 from modal_cockpit.cli import main
 from modal_cockpit.errors import ExternalCommandError
-from modal_cockpit.modal_cli import parse_token_info
+from modal_cockpit.modal_cli import ModalCli, TokenInfo, parse_token_info
 
 FAKE_CLI = """#!{python}
 import json, os, sys
@@ -49,7 +48,8 @@ class Modal:
         self.state = tmp_path / "token-owners.json"
         self.log = tmp_path / "cli-log.txt"
         self.log.write_text("", encoding="utf-8")
-        monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
+        # A globally installed cockpit of a different version would trip doctor --strict.
+        monkeypatch.setenv("PATH", str(bin_dir))
         monkeypatch.setenv("FAKE_CLI_STATE", str(self.state))
         monkeypatch.setenv("FAKE_CLI_LOG", str(self.log))
         self.owners({"ak-alpha": {"workspace": "team-a", "id": "ac-AAA"}, "ak-beta": {"workspace": "team-b", "id": "ac-BBB"}})
@@ -182,6 +182,41 @@ def test_rejected_credentials_are_an_error_and_are_not_shown(accounts, modal, ca
     shown = capsys.readouterr()
     assert "verify: Modal did not accept the credentials" in shown.err
     assert "ak-alpha" not in shown.out + shown.err
+
+
+@pytest.mark.parametrize("failure", ["rejected", "other-workspace", "missing-id"])
+def test_switch_verifies_before_publishing_any_changes(accounts, modal, failure, monkeypatch, capsys):
+    accounts.check_account_online("beta")
+    if failure == "rejected":
+        modal.owners({})
+    elif failure == "other-workspace":
+        modal.owners({"ak-beta": {"workspace": "elsewhere", "id": "ac-XYZ"}})
+    else:
+        monkeypatch.setattr(ModalCli, "token_info", lambda self, alias: TokenInfo(None, None, None))
+
+    def snapshot():
+        return {p: p.read_bytes() for p in accounts.store.root.rglob("*") if p.is_file()}
+
+    before = snapshot()
+    config = accounts.config_path.read_bytes()
+    assert main(cli(accounts, "switch", "beta", "--verify")) == 1
+    output = capsys.readouterr()
+    assert "verify:" in output.err and "active profile:" not in output.out
+    assert accounts.current_status()["file_active_profile"] == "alpha"
+    assert accounts.config_path.read_bytes() == config and snapshot() == before
+
+
+def test_verified_switch_checks_the_profile_it_will_restore(accounts, modal):
+    accounts.config_path.write_text(accounts.config_path.read_text().split("[beta]")[0])
+    assert main(cli(accounts, "switch", "beta", "--verify")) == 0
+    assert modal.calls() == 1
+    assert accounts.current_status()["file_active_profile"] == "beta"
+    assert accounts.store.list_metadata()["beta"]["workspace"] == "team-b"
+    accounts.switch("alpha")
+    accounts.config_path.write_text(accounts.config_path.read_text().replace("ak-beta", "unrecognized"))
+    assert main(cli(accounts, "switch", "beta", "--verify", "--force-snapshot")) == 0
+    assert accounts.current_status()["file_active_profile"] == "beta"
+    assert "unrecognized" not in accounts.config_path.read_text()
 
 
 def test_modal_that_does_not_answer_is_an_error(accounts, monkeypatch):
