@@ -147,6 +147,8 @@ modal-cockpit switch work --verify
 
 ### 5. Run commands in parallel without switching globally
 
+With Modal 1.7.1, profiles may also use an access token or an OIDC token file and trust ID. These are separate authentication methods, not settings to carry over when replacing a token. The OIDC file itself is **not** backed up. `exec` strips inherited `MODAL_ACCESS_TOKEN`, `MODAL_OIDC_TOKEN_FILE` and `MODAL_OIDC_TRUST_ID` by default. It always removes `MODAL_EXTRA_CA_CERT_FILE` and `MODAL_EXTRA_CA_CERT_DIR`, even with `--keep-env`; configure extra trust roots in the intended profile.
+
 `exec` sets `MODAL_PROFILE` and the managed `MODAL_CONFIG_PATH` only for one child process. By default it also removes credential overrides plus transport overrides such as `MODAL_ENVIRONMENT`, `MODAL_SERVER_URL`, `MODAL_STREAMS_URL`, `MODAL_OVERRIDE_HEADERS` and `MODAL_DISABLE_API_PROXY`, so inherited shell state cannot silently redirect the command to another account or endpoint. Modal container runtime variables (`MODAL_IS_REMOTE`, `MODAL_TASK_ID`, `MODAL_SYNC_ENTRYPOINT` and similar) are removed too, so `exec` behaves like a local CLI even inside a Modal container. Other optional Modal feature flags are intentionally inherited; use `--keep-env` only when credential variables are also needed. The child's exit code is returned unchanged (`127` if the command is not found, `126` if it is not executable, `128+N` if it died from signal `N`). Stop signals reach the command exactly once: Ctrl-C and other signals sent to the whole process group are left to the command itself, so Modal can stop its app gracefully, while `SIGINT`/`SIGTERM`/`SIGHUP` sent to modal-cockpit alone (a supervisor, `kill PID`) are forwarded to it. The `env` command emits matching `unset` commands:
 
 ```bash
@@ -190,9 +192,28 @@ modal-cockpit transfer personal work --all-volumes --verify --yes
 
 Resume an interrupted transfer with the same command. Completed writes and unfinished attempts are recorded separately. The next run checks uncertain writes by SHA-256 even without `--verify`. If ownership cannot be confirmed, inspect the conflict instead of automatically adding `--force`. A dry run estimates work from metadata only: a content check can still stop the actual transfer.
 
+### Start with only the files you need
+
+For example, get the latest model and its configuration across first, without caches:
+
+```bash
+modal-cockpit transfer personal work training --include checkpoints/latest --include config.json --exclude '*.tmp' --dry-run
+modal-cockpit transfer personal work training --include checkpoints/latest --include config.json --exclude '*.tmp' --verify --yes
+modal-cockpit compare personal work training --include checkpoints/latest --include config.json --exclude '*.tmp' --checksum
+```
+
+- Quote shell globs. Patterns match case-sensitive paths relative to the volume root, including dotfiles. `*` can cross `/`; a directory match covers its entire subtree. Multiple `--include` patterns form a union; `--exclude` wins. An empty match in a requested volume stops the operation.
+- The plan, conflict checks, copy and final verification cover the selection. Files outside it are not overwritten, even with `--force`. Unsafe paths, unsupported entries and file/directory conflicts are still rejected before copying.
+- A later unfiltered run reuses the same journal. You can copy the remaining files without resending confirmed ones. Stop writers before resuming. With filters, `--no-resume` ignores only the selected records, so the existing journal must be readable.
+- `--dry-run --json` distinguishes `total_copy_bytes` (possible work), `total_skipped_bytes` (already copied) and `total_filtered_bytes` (outside the selection). The actual run reports `total_copied_bytes` instead of the estimate.
+
 ### Two ways to copy
 
-By default the data goes **through this computer**, a portion at a time: up to 1 GiB (or one larger file) is downloaded to a private temporary directory, uploaded to the destination and deleted. Tokens never leave this computer. The speed is that of your connection: every byte is downloaded and uploaded, and with `--verify` read back once more.
+By default data goes **through this computer**. Downloads can overlap the previous upload and verification. Together the staged portions occupy at most 1 GiB, or one larger file alone. Only source reads run ahead; writes and journal updates stay ordered. Each copied byte uses both your download and upload bandwidth, plus a readback with `--verify`. No credentials are shared between accounts.
+
+`--workers N` controls parallel file reads (1–32 per account, default 8 locally and 16 inside Modal). Use `--workers 1` for serial file reads without prefetch. The SDK still controls block transfers and batch uploads. Increasing the limit can help with many small files but can also increase memory use and throttling. The speed and remaining time on stderr are estimates based on the amount processed, including checks, not a network benchmark.
+
+One command reuses an isolated SDK process per account and lists volume names once per account. File inventories are still read again after copying. Remote apps use separate one-shot processes and send results in pages rather than one message per file.
 
 `--remote` copies **inside Modal**:
 
@@ -204,7 +225,7 @@ A function in the destination account stages each batch on the container's tempo
 
 - the token of the source account is sent to Modal as a secret of a temporary app in the destination account. Use `--remote` between accounts you own, and create a new source token afterwards (`modal-cockpit login <alias>`) if anyone else can manage the destination workspace;
 - the function uses a few CPU-minutes of the destination account;
-- the source account must use a token, not OAuth.
+- the source account must use a Modal token ID and secret, not OAuth, OIDC or an access token.
 
 ### Other options
 
@@ -220,15 +241,15 @@ modal-cockpit transfer personal work my-volume --verify-full --yes
 
 ### What to know
 
-- The destination volume is created if it does not exist, with the same VolumeFS version as the source.
-- Without `--force` the destination must be empty or hold only files that modal-cockpit copied there. `--force` overwrites files at the same paths and keeps every other destination file: it merges, it does not mirror.
-- Encrypted records in `~/.modal-cockpit/transfers/` are keyed by both accounts, profiles, environments and volume names. `--no-resume` ignores them. Version 0.6 reads 0.5 records; older clients cannot resume a journal saved in the new format.
+- A new destination volume inherits the source VolumeFS version when known. An existing destination keeps its version; `--dry-run` and the result flag a known mismatch.
+- Without `--force` the destination within the selection must be empty or hold only files that modal-cockpit copied there. `--force` overwrites files at the same paths and keeps every other destination file: it merges, it does not mirror.
+- Encrypted records in `~/.modal-cockpit/transfers/` are keyed by both accounts, profiles, environments and volume names. Versions 0.6 and 0.7 read 0.5 records; 0.5 cannot resume a journal saved in the new format.
 - `--verify` reads copied files back and compares SHA-256. For earlier verified copies it trusts source size and modification time plus destination size. `--verify-full` instead rereads both sides, including apparently unchanged files. This costs extra I/O; identical files count as skipped. A changed source can update a confirmed copy, but unknown destination edits block replacement without `--force`.
 - When the copy ends, the destination is listed once more: a missing file or a wrong size is an error even without `--verify`.
 - Only regular files and directories are copied. Symlinks, FIFOs, sockets and unsafe paths (absolute, `..`) stop the transfer before anything is copied. Timestamps and permission bits are not preserved. Empty directories are recreated only by `--remote`.
 - Stop writers on **both** volumes first. Checks and writes are not one atomic operation. A transfer is not a snapshot and does not roll back earlier writes on failure.
 - Local staging holds plaintext while a portion is being copied. It is removed on exit, Ctrl-C, `SIGTERM` and `SIGHUP`; after `SIGKILL` or a power loss `doctor` reports what is left. Free disk space is checked before the copy starts.
-- `transfer` and `compare` need the Modal CLI: they run small helper scripts with its Python interpreter, which is read from the `modal` executable. Set `MODAL_COCKPIT_MODAL_PYTHON` to another Python that can import `modal` if it cannot be found. Tested against Modal 1.6.0, 1.6.4 and 1.7.0.
+- `transfer` and `compare` need the Modal CLI: they run small helper scripts with its Python interpreter, which is read from the `modal` executable. Set `MODAL_COCKPIT_MODAL_PYTHON` to another Python that can import `modal` if it cannot be found. Offline contracts tested against Modal 1.6.0, 1.6.4 and 1.7.1.
 - The source account must still be able to read the volume: transfer cannot bypass Modal billing or access restrictions. Legacy `modal.NetworkFileSystem` objects are not supported.
 
 ## What else the old account has
@@ -237,9 +258,16 @@ Volumes are not everything an account holds. `compare` lists what the source acc
 
 ```bash
 modal-cockpit compare personal work
+modal-cockpit compare personal work --volumes-only
+modal-cockpit compare personal work datasets checkpoints --checksum
+modal-cockpit compare personal work training --dest-volume restored --checksum --json
 ```
 
-It compares volumes (paths, sizes and VolumeFS versions when available), secrets, deployed apps and environments. Missing resources or a known version mismatch give exit code `1`. Copying into an existing volume cannot change its version. `compare` and `transfer --dry-run` use a temporary config and do not repair or sync local profiles. Modal does not reveal secret values, so secrets have to be created again by hand, and apps have to be deployed from their source code:
+Volume names, path filters or `--volumes-only` restrict the check to volumes and skip listing secrets, apps and environments. In JSON, `scope` is `volumes` or `account`, and `check` is `metadata` or `sha256`. The comparison is directional: extra destination files are allowed; empty directories and permissions are not compared.
+
+`--checksum` reads both copies of each same-size file **through this computer**, without staging, writing or adopting files into the transfer journal. It can consume twice the selected data size in download traffic, even after a remote transfer. Missing and different-size files need no readback. Stop writers first. `volumes.checksums` reports pairs checked, bytes per side, mismatch counts and up to five example paths per volume. A difference exits with `1`; an unreadable file or incomplete check is an error (`2`).
+
+It compares volumes (paths, sizes and VolumeFS versions when available), secrets, deployed apps and environments. Missing resources or a known version mismatch give exit code `1`. Copying into an existing volume cannot change its version. `compare` and `transfer --dry-run` use a separate temporary config for each account and do not repair or sync local profiles. Modal does not reveal secret values, so secrets have to be created again by hand, and apps have to be deployed from their source code:
 
 ```bash
 modal-cockpit exec work -- modal secret create my-secret KEY=value
@@ -362,8 +390,8 @@ export MODAL_COCKPIT_LANG=ru        # every command in this shell
 | `current` | show the active profile, including `MODAL_PROFILE` override |
 | `exec <alias> -- cmd ...` | run one command as an account without global switching |
 | `env <alias>` | print shell commands for `eval` |
-| `transfer` | copy Modal Volumes to another account, through this computer or inside Modal; resumable |
-| `compare` | show the volumes, secrets, deployed apps and environments the destination account lacks |
+| `transfer` | resume copying volumes or selected paths, locally or inside Modal |
+| `compare` | compare account resources or selected volumes; optional read-only SHA-256 check |
 | `backup` / `backups` / `restore` | manage encrypted whole-config backups |
 | `remove` | remove an account snapshot; optionally remove an inactive profile |
 | `doctor` | validate configuration, store, permissions, and env overrides |
@@ -423,7 +451,8 @@ Code layout:
 | `core.py` | accounts, Modal config, switch, sync, backups and restore |
 | `modal_cli.py` | every call to the Modal CLI and every assumption about its commands and output |
 | `transfer.py` | transfer plan, resume state, local and remote copy, verification |
-| `modal_sdk.py`, `sdk/` | helper scripts that use the Modal Python SDK, run by the Modal CLI's own interpreter |
+| `modal_sdk.py`, `sdk_process.py`, `sdk/` | account-scoped workers and scripts run by the Modal CLI's Python interpreter |
+| `volume_paths.py` | volume path validation and selection for transfer and compare |
 | `compare.py` | what one account has that another lacks |
 | `doctor.py` | diagnostics |
 | `isolation.py`, `signals.py` | environment of child processes, signal delivery for `exec` |

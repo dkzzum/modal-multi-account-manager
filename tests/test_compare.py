@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import stat
+import subprocess
 import sys
 from pathlib import Path
 
@@ -11,6 +13,8 @@ import pytest
 
 from modal_cockpit.cli import main
 from modal_cockpit.errors import CockpitError, ExternalCommandError
+
+from .conftest import read_toml
 
 FAKE_CLI = """#!{python}
 import json, os, sys
@@ -145,6 +149,123 @@ def test_same_files_do_not_hide_a_volume_version_mismatch(accounts, fake_modal, 
     assert main(run(accounts)) == 1
     report = capsys.readouterr().out
     assert "VolumeFS v2 -> v1" in report and "copy them with" not in report
+
+
+def test_read_only_checksums_detect_equal_size_edits_without_reading_known_differences(accounts, fake_modal, capfd):
+    source = {"same": "ok", "empty": "", "changed": "old", "short": "long", "absent": "1"}
+    destination = {"same": "ok", "empty": "", "changed": "new", "short": "x", "extra": "keep"}
+    fake_modal.write(state({}, {}, {"data": source}, {"data": destination}))
+    before = fake_modal.read()
+    config = accounts.config_path.read_bytes()
+    store = {p: p.read_bytes() for p in accounts.store.root.rglob("*") if p.is_file()}
+    assert main(run(accounts, "data", "--checksum", "--json")) == 1
+    captured = capfd.readouterr()
+    result = json.loads(captured.out)
+    assert not result["ready"] and result["scope"] == "volumes"
+    assert result["volumes"]["checksums"]["data"] == {
+        "files": 3, "bytes_per_side": 5, "mismatches": 1, "examples": ["changed"],
+    }
+    assert result["volumes"]["different"] == [
+        {"name": "data", "missing_files": 1, "different_files": 1, "checksum_mismatches": 1}
+    ]
+    assert "SHA-256" in captured.err
+    assert sorted((r["profile"], r["path"]) for r in fake_modal.log("read_file")) == [
+        (account, name) for account in ("new", "old") for name in ("changed", "empty", "same")
+    ]
+    assert not fake_modal.log("download", "create_volume", "upload", "remote_call")
+    assert accounts.config_path.read_bytes() == config and fake_modal.read() == before
+    assert store == {p: p.read_bytes() for p in accounts.store.root.rglob("*") if p.is_file()}
+
+
+def test_renamed_and_filtered_comparison_does_not_check_unrelated_resources(accounts, fake_modal, capfd):
+    fake_modal.write(state(
+        {"secret": "unavailable"}, {}, {"data": {"a": "abc", "ignore": "other"}, "skip": {"f": "x"}},
+        {"renamed": {"a": "def", "ignore": "x"}},
+    ))
+    args = ("data", "--dest-volume", "renamed", "--exclude", "ignore", "--source-env", "train", "--dest-env", "backup")
+    assert main(run(accounts, *args, "--json")) == 0
+    report = json.loads(capfd.readouterr().out)
+    assert "secrets" not in report and report["volumes"]["same"] == ["data"]
+    assert report["destination_volume"] == "renamed"
+    assert not fake_modal.log("read_file")
+    assert main(run(accounts, *args, "--checksum", "--workers", "1")) == 1
+    text = capfd.readouterr().out
+    assert "data -> renamed" in text and "1 SHA-256 mismatch" in text and "'a'" in text
+    assert "--dest-volume renamed" in text and "--exclude ignore" in text and "--verify-full" in text
+    assert "--source-env train" in text and "--dest-env backup" in text
+    assert "--force" not in text and "has everything" not in text
+    assert {(r["volume"], r["environment"]) for r in fake_modal.log("listdir")} == {
+        ("data", "train"), ("renamed", "backup"),
+    }
+    fake_modal.set_file("new", "renamed", "a", "abc")
+    assert main(run(accounts, *args, "--checksum")) == 0
+
+
+def test_volumes_only_comparison_is_not_a_claim_about_the_entire_account(accounts, fake_modal, capfd):
+    data = {"a": {}, "b": {"key": "value"}}
+    fake_modal.write(state({"secret": [{"name": "must-recreate"}]}, {}, data, data))
+    assert main(run(accounts, "--volumes-only", "--checksum")) == 0
+    text = capfd.readouterr().out
+    assert "selected volumes" in text and "has everything" not in text
+    assert main(run(accounts, "--checksum")) == 1
+    assert "must-recreate" in capfd.readouterr().out
+    assert main(run(accounts, "nonexistent")) == 2
+    assert main(run(accounts, "a", "b", "--dest-volume", "copy")) == 2
+
+
+def test_checksum_fails_closed_on_bad_reads_even_if_both_sides_return_the_same_bad_size(accounts, fake_modal):
+    data = {"data": {"file": "good"}}
+    fake_modal.write({**state({}, {}, data, data), "corrupt_downloads": {"old:data": True, "new:data": True}})
+    with pytest.raises(CockpitError, match="size changed"):
+        accounts.compare("old", "new", checksum=True)
+    fake_modal.change(corrupt_downloads={}, fail_reads={"new:data": ["file"]})
+    with pytest.raises(ExternalCommandError, match="injected read failure"):
+        accounts.compare("old", "new", checksum=True)
+
+
+@pytest.mark.parametrize("options", [[], ["--json"]])
+def test_checksum_examples_redact_both_accounts(accounts, fake_modal, capfd, options):
+    markers = {"old": "fixture-left", "new": "fixture-right"}
+    for alias, marker in markers.items():
+        accounts.import_profile_section(alias, profile=None, section={"access_token": marker}, reason="test")
+    path = "/".join((*markers.values(), "weights.bin"))
+    fake_modal.write(state({}, {}, {"data": {path: "a"}}, {"data": {path: "b"}}))
+
+    assert main(run(accounts, "data", "--checksum", *options)) == 1
+    captured = capfd.readouterr()
+    assert "[redacted]/[redacted]/weights.bin" in captured.out
+    assert not any(marker in captured.out + captured.err for marker in markers.values())
+
+
+@pytest.mark.parametrize("action", ["compare", "dry-run", "failed-compare"])
+def test_previews_pass_only_the_selected_profile_to_each_process(accounts, fake_modal, monkeypatch, action):
+    data = {"data": {"weights.bin": "sample"}}
+    fake_modal.write(state({}, {}, data, data))
+    seen = {}
+    spawn = subprocess.Popen
+
+    def check_config(*args, **kwargs):
+        env = kwargs["env"]
+        profile = env["MODAL_PROFILE"]
+        path = Path(env["MODAL_CONFIG_PATH"])
+        assert path != accounts.config_path
+        assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert list(read_toml(path)) == [profile]
+        assert seen.setdefault(profile, path) == path
+        return spawn(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", check_config)
+    if action == "dry-run":
+        accounts.transfer_volume("old", "new", "data", dry_run=True)
+    elif action == "failed-compare":
+        fake_modal.change(fail_reads={"new:data": ["weights.bin"]})
+        with pytest.raises(ExternalCommandError, match="injected read failure"):
+            accounts.compare("old", "new", checksum=True)
+    else:
+        assert accounts.compare("old", "new", checksum=True)["ready"]
+    assert set(seen) == {"old", "new"} and seen["old"] != seen["new"]
+    assert all(not path.parent.exists() for path in seen.values())
 
 
 def test_previews_do_not_restore_or_sync_live_profiles(accounts, fake_modal):

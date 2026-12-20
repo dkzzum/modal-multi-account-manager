@@ -14,6 +14,7 @@ from .atomic import ensure_private_dir, exclusive_lock, write_text_atomic
 from .crypto import LocalCipher, utc_now
 from .errors import CryptoError, StoreError
 from .i18n import tr
+from .isolation import AUTH_METHODS
 
 INDEX_VERSION = 1
 ACCOUNT_KIND = "modal-profile"
@@ -133,10 +134,9 @@ def fingerprint(value: Any) -> str | None:
 
 
 def auth_type(section: dict[str, Any]) -> str:
-    if section.get("token_id") or section.get("token_secret"):
-        return "token"
-    if section.get("oauth_refresh_token") or section.get("oauth_client_id") or section.get("oauth_client_secret") or section.get("oauth_jwt_key"):
-        return "oauth"
+    for kind, keys in AUTH_METHODS.items():
+        if any(section.get(key) for key in keys):
+            return kind
     return "settings-only"
 
 

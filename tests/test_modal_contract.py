@@ -154,6 +154,11 @@ def test_exec_environment_pins_the_account_against_inherited_overrides(cockpit: 
         "MODAL_TOKEN_SECRET": "as-hostile",
         "MODAL_ENVIRONMENT": "hostile-environment",
         "MODAL_SERVER_URL": "https://hostile.example",
+        "MODAL_ACCESS_TOKEN": "unrelated-access",
+        "MODAL_OIDC_TOKEN_FILE": "/unrelated/identity",
+        "MODAL_OIDC_TRUST_ID": "unrelated-trust",
+        "MODAL_EXTRA_CA_CERT_FILE": "/unrelated/cert",
+        "MODAL_EXTRA_CA_CERT_DIR": "/unrelated/directory",
     }
     for name, value in hostile.items():
         monkeypatch.setenv(name, value)
@@ -164,6 +169,8 @@ def test_exec_environment_pins_the_account_against_inherited_overrides(cockpit: 
     assert pinned["token_id"] == ALPHA[0]
     assert pinned["server_url"] == defaults["server_url"]
     assert pinned["environment"] is None
+    for key in ("access_token", "oidc_token_file", "oidc_trust_id", "extra_ca_cert_file", "extra_ca_cert_dir"):
+        assert pinned.get(key) == defaults.get(key)
 
     assert modal_settings(env=cockpit.build_exec_environment("beta"))["token_id"] == BETA[0]
 
@@ -256,6 +263,9 @@ def test_helper_answers_under_the_interpreter_of_the_modal_cli(cockpit: ModalCoc
 
     assert info["protocol"] == 1
     assert ModalCli.read_version(MODAL) == tuple(int(part) for part in info["modal_version"].split(".")[:3])
+    with cockpit.sdk.session():
+        assert cockpit.sdk.info("alpha") == info
+        assert cockpit.sdk.info("alpha") == info
 
 
 def test_remote_copy_function_is_accepted_by_the_sdk(cockpit: ModalCockpit):

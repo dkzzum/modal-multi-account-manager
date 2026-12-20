@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import subprocess
 import sys
 from pathlib import Path
 
@@ -285,6 +286,41 @@ def test_exec_delivers_sigint_exactly_once_without_terminal(tmp_path, target):
     else:
         process.send_signal(signal_module.SIGINT)
     assert process.wait(timeout=30) == 42
+    assert counter.read_text() == "1"
+
+
+@pytest.mark.parametrize("target", ["process", "group"])
+def test_signal_while_popen_has_not_returned_yet(tmp_path, target):
+    """The command may already be handling signals before the parent gets its Popen object."""
+
+    _seed_cli_account(tmp_path)
+    counter = tmp_path / "count.txt"
+    args = _counting_command(tmp_path, counter)[3:]
+    launcher = """
+import os, signal, subprocess, sys
+from modal_cockpit.cli import main
+spawn = subprocess.Popen
+def start(command, **kwargs):
+    if command[-1] != sys.argv[-1]:
+        return spawn(command, **kwargs)
+    proc = spawn(command, stdout=subprocess.PIPE, **kwargs)
+    try:
+        assert proc.stdout.readline() == b'ready\\n'
+        send = os.killpg if sys.argv[1] == 'group' else os.kill
+        send(os.getpid(), signal.SIGINT)
+        return proc
+    except BaseException:
+        proc.terminate()
+        proc.wait()
+        raise
+subprocess.Popen = start
+sys.exit(main(sys.argv[2:]))
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", launcher, target, *args], start_new_session=True,
+        env=_cli_env(tmp_path), capture_output=True, timeout=15, check=False,
+    )
+    assert result.returncode == 42
     assert counter.read_text() == "1"
 
 

@@ -26,13 +26,21 @@ The tool is designed to avoid printing secrets, use restrictive permissions,
 serialize writes, create encrypted backups, and write configuration files
 atomically.
 
-`switch --verify`, `compare` and `transfer --dry-run` give the Modal client a
-private temporary config containing only the selected profiles. These files are
-removed on exit. After an unclean shutdown, `doctor` reports leftover
+`switch --verify`, `compare` and `transfer --dry-run` use a separate temporary
+config per account. Each CLI and SDK process gets a `0600` file containing only
+its selected profile, inside a `0700` directory. The directory is removed on
+normal exit and handled errors. After an unclean shutdown, `doctor` reports leftover
 `profile-check-*` directories under the cockpit store.
 
-Volume transfer stages one portion of the copied data at a time in a temporary
-plaintext local directory. The directory is removed after a normal exit and on
+Volume operations reuse an SDK process only within one command and one account.
+An OIDC profile stores a path and trust ID, not a backup of the identity file.
+`compare --checksum` streams both sides through this computer but does not
+stage files, write volumes or update transfer records. Its report may include
+example paths of files with different contents.
+
+Local volume transfer can stage the next portion during an upload. Both
+portions share a 1 GiB limit, with a single larger file processed alone.
+The private plaintext directory is removed after a normal exit and on
 Ctrl-C, SIGTERM and SIGHUP, but plaintext remnants can remain after SIGKILL or a
 power loss. Choose `--staging-dir` carefully and remove stale `volume-transfer-*`
 directories if `doctor` reports them.

@@ -1,24 +1,34 @@
 from __future__ import annotations
 
-import json
 import os
 import re
 import shlex
 import shutil
-import subprocess
-import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack, closing, contextmanager
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
-from .errors import ExternalCommandError
+from .errors import CockpitError, ExternalCommandError
 from .i18n import tr
-from .modal_cli import ModalCli, relay_redacted, stop_process
+from .modal_cli import ModalCli
+from .sdk_process import SdkProcess
 
 PYTHON_ENV = "MODAL_COCKPIT_MODAL_PYTHON"
 PROTOCOL = 1
 SCRIPTS = Path(__file__).parent / "sdk"
+T = TypeVar("T")
+
+
+def worker_count(workers: int | None, *, remote: bool = False) -> int:
+    if workers is None:
+        return 16 if remote else 8
+    if type(workers) is not int or not 1 <= workers <= 32:
+        raise CockpitError(tr("--workers must be between 1 and 32"))
+    return workers
 
 
 @dataclass(frozen=True)
@@ -70,13 +80,14 @@ def interpreter_of(executable: str) -> str | None:
 class ModalSdk:
     """Runs the scripts in ``modal_cockpit/sdk`` under the Python interpreter of the installed Modal CLI.
 
-    One process serves one account and one operation: the process gets the same pinned environment as
-    ``exec``, so credentials are read by Modal itself and two accounts never share a process.
+    A session reuses a separate interpreter and SDK client per account for volume operations.
+    Remote apps and calls outside a session always get a fresh, one-shot process.
     """
 
     def __init__(self, cli: ModalCli):
         self.cli = cli
         self._python: str | None = None
+        self._workers: ContextVar[dict[str, SdkProcess] | None] = ContextVar("sdk_workers", default=None)
 
     def python(self) -> str:
         if self._python is None:
@@ -100,6 +111,43 @@ class ModalSdk:
                 self._python = found
         return self._python
 
+    @contextmanager
+    def session(self) -> Iterator[None]:
+        workers: dict[str, SdkProcess] = {}
+        token = self._workers.set(workers)
+        try:
+            yield
+        finally:
+            self._workers.reset(token)
+            with ExitStack() as cleanup:
+                for worker in workers.values():
+                    cleanup.callback(worker.close)
+
+    @contextmanager
+    def background_read(self, alias: str, read: Callable[[], T]) -> Iterator[Future[T]]:
+        """Overlap an existing source worker's read with work on the other account only."""
+
+        workers = self._workers.get()
+        assert workers is not None and alias in workers
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(copy_context().run, read)
+            try:
+                yield future
+            finally:
+                # An interrupted/failed upload must not wait for a long or stuck download.
+                if not future.done():
+                    workers[alias].stop()
+
+    def _start(self, alias: str, script: str, secrets: Sequence[str], *, persistent: bool) -> SdkProcess:
+        self.cli.accounts.ensure_profile_present(alias)
+        env = self.cli.accounts.build_exec_environment(alias)
+        # The SDK can still hold the original credentials after a concurrent profile update.
+        pinned = (*self.cli.accounts.account_secrets(alias), *secrets)
+        return SdkProcess(
+            self.python(), SCRIPTS / script, alias, env,
+            lambda text: self.cli.redact_for_alias(text, alias, pinned), persistent=persistent,
+        )
+
     def call(
         self,
         alias: str,
@@ -111,74 +159,13 @@ class ModalSdk:
     ) -> dict[str, Any]:
         """Run one operation for ``alias`` and return its result; progress lines go to ``on_event``."""
 
-        self.cli.accounts.ensure_profile_present(alias)
-        python = self.python()
-        env = self.cli.accounts.build_exec_environment(alias)
-        operation = str(request.get("op"))
-
-        def redact(text: str) -> str:
-            return self.cli.redact_for_alias(text, alias, extra_secrets)
-
-        try:
-            process = subprocess.Popen(
-                [python, str(SCRIPTS / script)],
-                env=env,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-        except OSError as exc:
-            raise ExternalCommandError(
-                tr("failed to run the Modal SDK with {python!r}: {exc}", python=python, exc=exc)
-            ) from exc
-        assert process.stdin is not None and process.stdout is not None and process.stderr is not None
-        relay = threading.Thread(
-            target=relay_redacted,
-            args=(process.stderr, lambda data: redact(data.decode("utf-8", errors="replace")).encode("utf-8")),
-            daemon=True,
-        )
-        relay.start()
-        outcome: dict[str, Any] | None = None
-        try:
-            try:
-                process.stdin.write(json.dumps(request, ensure_ascii=True).encode("ascii"))
-                process.stdin.close()
-            except BrokenPipeError:
-                pass
-            for line in process.stdout:
-                try:
-                    event = json.loads(line)
-                    kind = event["type"]
-                except (ValueError, KeyError, TypeError) as exc:
-                    raise ExternalCommandError(
-                        tr("the Modal SDK helper returned malformed output during {operation}", operation=operation)
-                    ) from exc
-                if kind in ("result", "error"):
-                    outcome = event
-                elif on_event is not None:
-                    on_event(event)
-            returncode = process.wait()
-        except BaseException:
-            stop_process(process)
-            raise
-        finally:
-            process.stdout.close()
-            relay.join(timeout=5)
-            process.stderr.close()
-        if outcome is not None and outcome["type"] == "result" and returncode == 0 and isinstance(outcome.get("data"), dict):
-            return outcome["data"]
-        if outcome is not None and outcome["type"] == "error":
-            detail = redact(f"{outcome.get('error') or 'error'}: {outcome.get('message') or ''}").strip()[-1200:]
-        else:
-            detail = tr("the helper exited with code {returncode} without a result", returncode=returncode)
-        raise ExternalCommandError(
-            tr(
-                "Modal SDK operation {operation} failed for account {alias!r}: {detail}",
-                operation=operation,
-                alias=alias,
-                detail=detail,
-            )
-        )
+        workers = self._workers.get()
+        if workers is None or script != "volume_worker.py" or extra_secrets:
+            with closing(self._start(alias, script, extra_secrets, persistent=False)) as worker:
+                return worker.request(request, on_event)
+        if alias not in workers:
+            workers[alias] = self._start(alias, script, (), persistent=True)
+        return workers[alias].request(request, on_event)
 
     def info(self, alias: str) -> dict[str, Any]:
         return self.call(alias, {"op": "info"})
@@ -231,17 +218,20 @@ class ModalSdk:
 
         def collect(event: dict[str, Any]) -> None:
             if event.get("type") == "file":
-                done[int(event["index"])] = (int(event["size"]), str(event["sha256"]))
+                index, size, digest = int(event["index"]), int(event["size"]), event["sha256"]
+                if index in done or size < 0 or not re.fullmatch("[0-9a-f]{64}", digest):
+                    raise ValueError("invalid file result")
+                done[index] = (size, digest)
             elif event.get("type") == "progress" and on_progress is not None:
                 on_progress(int(event["bytes"]))
 
         try:
-            self.call(alias, request, on_event=collect)
+            result = self.call(alias, request, on_event=collect)
         except (KeyError, TypeError, ValueError) as exc:
             raise ExternalCommandError(
                 tr("the Modal SDK helper returned malformed output during {operation}", operation=request["op"])
             ) from exc
-        if sorted(done) != list(range(len(request["files"]))):
+        if result.get("files") != len(done) or sorted(done) != list(range(len(request["files"]))):
             raise ExternalCommandError(
                 tr("the Modal SDK helper returned malformed output during {operation}", operation=request["op"])
             )
@@ -254,6 +244,7 @@ class ModalSdk:
         files: Sequence[tuple[str, Path]],
         *,
         environment: str | None = None,
+        workers: int | None = None,
         on_progress: Callable[[int], None] | None = None,
     ) -> list[tuple[int, str]]:
         """Download ``(remote path, local file)`` pairs; returns the size and SHA-256 of each downloaded file."""
@@ -262,6 +253,7 @@ class ModalSdk:
             "op": "download",
             "volume": volume,
             "environment": environment,
+            "concurrency": worker_count(workers),
             "files": [{"path": path, "local": str(local)} for path, local in files],
         }
         done = self._per_file(alias, request, on_progress)
@@ -274,11 +266,15 @@ class ModalSdk:
         paths: Sequence[str],
         *,
         environment: str | None = None,
+        workers: int | None = None,
         on_progress: Callable[[int], None] | None = None,
     ) -> list[tuple[int, str]]:
         """Read files back from a volume without storing them; returns the size and SHA-256 of each."""
 
-        request = {"op": "hash", "volume": volume, "environment": environment, "files": [{"path": path} for path in paths]}
+        request = {
+            "op": "hash", "volume": volume, "environment": environment,
+            "concurrency": worker_count(workers), "files": [{"path": path} for path in paths],
+        }
         done = self._per_file(alias, request, on_progress)
         return [done[index] for index in range(len(paths))]
 

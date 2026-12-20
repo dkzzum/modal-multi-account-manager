@@ -16,8 +16,10 @@ from .core import ModalCockpit
 from .errors import CockpitError, ExternalCommandError
 from .i18n import LANGUAGE_ENV, LANGUAGES, resolve_language, set_language, tr
 from .isolation import CREDENTIAL_ENV_VARS, ISOLATION_ENV_VARS
+from .modal_sdk import worker_count
 from .paths import coerce_path, default_modal_config_path, default_store_home
 from .transfer import format_size
+from .volume_paths import PathSelection
 
 
 def build_cockpit(args: argparse.Namespace) -> ModalCockpit:
@@ -252,6 +254,8 @@ def cmd_transfer(args: argparse.Namespace) -> int:
         )
     if args.destination_volume:
         cockpit.validate_destination_volume_name(args.destination_volume)
+    selection = PathSelection(args.include, args.exclude)
+    workers = worker_count(args.workers, remote=args.remote)
     if not args.dry_run:
         if args.all_volumes:
             target = "all volumes"
@@ -259,6 +263,8 @@ def cmd_transfer(args: argparse.Namespace) -> int:
             target = f"volume {volumes[0]} -> {args.destination_volume}"
         else:
             target = "volumes " + ", ".join(volumes)
+        if selection:
+            target += f", include={selection.include!r}, exclude={selection.exclude!r}"
         if args.remote:
             action = tr(
                 "copy Modal volume data inside Modal; the token of the source account is sent to a container "
@@ -286,6 +292,9 @@ def cmd_transfer(args: argparse.Namespace) -> int:
         "remote": args.remote,
         "resume": not args.no_resume,
         "dry_run": args.dry_run,
+        "include": selection.include,
+        "exclude": selection.exclude,
+        "workers": workers,
     }
     if len(volumes) == 1:
         results = [
@@ -306,6 +315,7 @@ def cmd_transfer(args: argparse.Namespace) -> int:
     # A dry run ends with 2 when the real run would be refused for lack of --force.
     blocked = args.dry_run and not args.force and any(item["needs_force"] for item in results)
     if args.json:
+        work = "copy" if args.dry_run else "copied"
         print_json(
             {
                 "source_account": args.source_account,
@@ -315,6 +325,11 @@ def cmd_transfer(args: argparse.Namespace) -> int:
                 "total_volumes": len(results),
                 "total_files": total_files,
                 "total_bytes": total_bytes,
+                f"total_{work}_files": sum(item[f"{work}_files"] for item in results),
+                f"total_{work}_bytes": sum(item[f"{work}_bytes"] for item in results),
+                "total_skipped_bytes": sum(item["skipped_bytes"] for item in results),
+                "total_filtered_bytes": sum(item.get("filtered_bytes", 0) for item in results),
+                "workers": workers,
             }
         )
         return 2 if blocked else 0
@@ -343,6 +358,7 @@ def cmd_transfer(args: argparse.Namespace) -> int:
                 verified=verified,
             )
         )
+        print_scope(item)
     print(
         tr(
             "transfer complete: {volumes} volumes, {files} files, {size}",
@@ -353,6 +369,16 @@ def cmd_transfer(args: argparse.Namespace) -> int:
     )
     print(tr("source volumes were not modified or deleted"))
     return 0
+
+
+def print_scope(item: dict[str, Any]) -> None:
+    if "filtered_files" in item:
+        print(tr("  filtered out:   {files} files, {size}", files=item["filtered_files"], size=format_size(item["filtered_bytes"])))
+    if item.get("fs_mismatch"):
+        print(tr(
+            "  VolumeFS v{source} -> v{destination}: the existing destination keeps its version",
+            source=item["fs_version"], destination=item["destination_fs_version"],
+        ))
 
 
 def print_plan(item: dict[str, Any]) -> None:
@@ -370,6 +396,7 @@ def print_plan(item: dict[str, Any]) -> None:
     print(
         tr("  already copied: {files} files, {size}", files=item["skipped_files"], size=format_size(item["skipped_bytes"]))
     )
+    print_scope(item)
     if item["create_volume"]:
         print(tr("  destination:    the volume will be created"))
     else:
@@ -394,6 +421,13 @@ def cmd_compare(args: argparse.Namespace) -> int:
         args.destination_account,
         source_environment=args.source_env,
         destination_environment=args.dest_env,
+        volumes=args.volume,
+        destination_volume=args.destination_volume,
+        volumes_only=args.volumes_only,
+        checksum=args.checksum,
+        workers=args.workers,
+        include=args.include,
+        exclude=args.exclude,
     )
     if args.json:
         print_json(report)
@@ -403,21 +437,30 @@ def cmd_compare(args: argparse.Namespace) -> int:
 
     def described(name: str) -> str:
         size = volumes["source"][name]
-        return tr("{name} ({files} files, {size})", name=name, files=size["files"], size=format_size(size["bytes"]))
+        label = f"{name} -> {args.destination_volume}" if args.destination_volume else name
+        return tr("{name} ({files} files, {size})", name=label, files=size["files"], size=format_size(size["bytes"]))
 
     print(tr("volumes:"))
     for name in volumes["missing"]:
         print(tr("  missing in {destination}: {item}", destination=destination, item=described(name)))
     for item in volumes["different"]:
-        print(
-            tr(
-                "  incomplete in {destination}: {item}; {missing} files missing, {different} files of another size",
-                destination=destination,
-                item=described(item["name"]),
-                missing=item["missing_files"],
-                different=item["different_files"],
+        if item["missing_files"] or item["different_files"]:
+            print(
+                tr(
+                    "  incomplete in {destination}: {item}; {missing} files missing, {different} files of another size",
+                    destination=destination,
+                    item=described(item["name"]),
+                    missing=item["missing_files"],
+                    different=item["different_files"],
+                )
             )
-        )
+        if item.get("checksum_mismatches"):
+            check = volumes["checksums"][item["name"]]
+            print(tr(
+                "  {item}: {count} SHA-256 mismatch(es); examples: {paths}",
+                item=described(item["name"]), count=check["mismatches"],
+                paths=", ".join(repr(path) for path in check["examples"]),
+            ))
     for name in volumes["same"]:
         print(tr("  same in both: {item}", item=described(name)))
     for name in volumes["fs_mismatch"]:
@@ -430,14 +473,28 @@ def cmd_compare(args: argparse.Namespace) -> int:
         print(tr("  nothing in {source}", source=source))
     unfinished = [*volumes["missing"], *(item["name"] for item in volumes["different"] if item["name"] not in volumes["fs_mismatch"])]
     if unfinished:
+        options = []
+        for flag, value in (("--source-env", args.source_env), ("--dest-env", args.dest_env), ("--dest-volume", args.destination_volume)):
+            if value is not None:
+                options.extend([flag, value])
+        for flag, patterns in (("--include", args.include), ("--exclude", args.exclude)):
+            for pattern in patterns:
+                options.extend([flag, pattern])
+        options.append("--verify-full" if args.checksum else "--verify")
         print(
             tr(
                 "  copy them with: modal-cockpit transfer {source} {destination} {names}",
-                source=source,
-                destination=destination,
-                names=" ".join(shlex.quote(name) for name in unfinished),
+                source=shlex.quote(source),
+                destination=shlex.quote(destination),
+                names=shlex.join([*unfinished, *options]),
             )
         )
+    if report["scope"] == "volumes":
+        if report["ready"]:
+            print(tr("all selected volumes and files match; other resources were not checked"))
+            return 0
+        print(tr("the selected volumes differ; other resources were not checked"))
+        return 1
     hints = {
         "secrets": tr("Modal does not reveal secret values: create them again in {destination}", destination=destination),
         "apps": tr("deploy them from their source code to {destination}", destination=destination),
@@ -544,6 +601,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return worst if args.strict else 0
 
 
+def add_file_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--include", action="append", default=[], metavar="GLOB",
+                        help=tr("select paths or directory trees relative to the volume root (repeatable)"))
+    parser.add_argument("--exclude", action="append", default=[], metavar="GLOB",
+                        help=tr("exclude matching paths or directory trees; overrides --include (repeatable)"))
+    parser.add_argument("--workers", type=int, metavar="N",
+                        help=tr("parallel file reads per account, 1-32 (default: 8 local, 16 remote); 1 disables prefetch"))
+
+
 def make_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="modal-cockpit",
@@ -607,7 +673,7 @@ def make_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("exec", help=tr("run a command as an account without globally switching"))
     p.add_argument("alias")
-    p.add_argument("--keep-env", action="store_true", help=tr("keep MODAL_TOKEN_ID/MODAL_TOKEN_SECRET/OAuth env overrides"))
+    p.add_argument("--keep-env", action="store_true", help=tr("keep Modal credential overrides (tokens, OAuth, OIDC)"))
     p.add_argument("command", nargs=argparse.REMAINDER)
     p.set_defaults(func=cmd_exec)
 
@@ -616,12 +682,13 @@ def make_parser() -> argparse.ArgumentParser:
     p.add_argument("--keep-env", action="store_true", help=tr("do not emit unset commands for credential overrides"))
     p.set_defaults(func=cmd_env)
 
-    p = sub.add_parser("transfer", help=tr("copy Modal volumes between managed accounts through local staging"))
+    p = sub.add_parser("transfer", help=tr("copy Modal volumes or selected files between managed accounts"))
     p.add_argument("source_account", help=tr("managed source account alias"))
     p.add_argument("destination_account", help=tr("managed destination account alias"))
     p.add_argument("volume", nargs="*", help=tr("volumes to copy; omit when using --all-volumes"))
     p.add_argument("--all-volumes", action="store_true", help=tr("copy every volume visible in the source account"))
     p.add_argument("--dest-volume", "--destination-volume", dest="destination_volume", help=tr("destination volume name"))
+    add_file_options(p)
     p.add_argument("--force", action="store_true", help=tr("overwrite existing destination files"))
     p.add_argument("--yes", action="store_true", help=tr("confirm remote writes without an interactive prompt"))
     p.add_argument("--json", action="store_true", help=tr("print machine-readable transfer summary"))
@@ -646,6 +713,11 @@ def make_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("compare", help=tr("show what the source account has that the destination lacks"))
     p.add_argument("source_account", help=tr("managed source account alias"))
     p.add_argument("destination_account", help=tr("managed destination account alias"))
+    p.add_argument("volume", nargs="*", help=tr("compare only these volumes; omit to check the whole account"))
+    p.add_argument("--dest-volume", "--destination-volume", dest="destination_volume", help=tr("destination volume name"))
+    p.add_argument("--volumes-only", action="store_true", help=tr("skip secrets, deployed apps and environments"))
+    p.add_argument("--checksum", action="store_true", help=tr("read equal-size files on both sides through this computer and compare SHA-256"))
+    add_file_options(p)
     p.add_argument("--json", action="store_true", help=tr("machine-readable output"))
     p.add_argument("--source-env", help=tr("Modal environment in the source account"))
     p.add_argument("--dest-env", "--destination-env", dest="dest_env", help=tr("Modal environment in the destination account"))

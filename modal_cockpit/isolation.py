@@ -3,20 +3,23 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-CREDENTIAL_ENV_VARS = (
-    "MODAL_TOKEN_ID",
-    "MODAL_TOKEN_SECRET",
-    "MODAL_OAUTH_REFRESH_TOKEN",
-    "MODAL_OAUTH_CLIENT_ID",
-    "MODAL_OAUTH_CLIENT_SECRET",
-    "MODAL_OAUTH_JWT_KEY",
-)
+# The same fields must be isolated, replaced, recovered and redacted as a group.
+AUTH_METHODS = {
+    "token": ("token_id", "token_secret"),
+    "oauth": ("oauth_refresh_token", "oauth_client_id", "oauth_client_secret", "oauth_jwt_key"),
+    "access-token": ("access_token",),
+    "oidc": ("oidc_token_file", "oidc_trust_id"),
+}
+AUTH_CONFIG_KEYS = tuple(key for keys in AUTH_METHODS.values() for key in keys)
+CREDENTIAL_ENV_VARS = tuple(f"MODAL_{key.upper()}" for key in AUTH_CONFIG_KEYS)
 TRANSPORT_ENV_VARS = (
     "MODAL_ENVIRONMENT",
     "MODAL_SERVER_URL",
     "MODAL_STREAMS_URL",
     "MODAL_OVERRIDE_HEADERS",
     "MODAL_DISABLE_API_PROXY",
+    "MODAL_EXTRA_CA_CERT_FILE",
+    "MODAL_EXTRA_CA_CERT_DIR",
     "MODAL_IS_REMOTE",
 )
 TERMINAL_ENV_VARS = (

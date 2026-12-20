@@ -80,12 +80,14 @@ Do not set credential overrides yourself:
 
 - `MODAL_TOKEN_ID`
 - `MODAL_TOKEN_SECRET`
+- `MODAL_ACCESS_TOKEN`, `MODAL_OIDC_TOKEN_FILE`, `MODAL_OIDC_TRUST_ID`
 - Modal OAuth token environment variables
 
 Do not pass `--keep-env` to `modal-cockpit exec` unless the user explicitly asks
 for it. The default behavior intentionally strips credential overrides plus
 transport overrides (`MODAL_ENVIRONMENT`, `MODAL_SERVER_URL`, `MODAL_STREAMS_URL`,
-`MODAL_OVERRIDE_HEADERS`, `MODAL_DISABLE_API_PROXY`, `MODAL_IS_REMOTE`), Modal
+`MODAL_OVERRIDE_HEADERS`, `MODAL_DISABLE_API_PROXY`, `MODAL_IS_REMOTE`,
+`MODAL_EXTRA_CA_CERT_FILE`, `MODAL_EXTRA_CA_CERT_DIR`), Modal
 container runtime variables (`MODAL_TASK_ID`, `MODAL_SYNC_ENTRYPOINT` and similar)
 and terminal-forcing variables that can corrupt machine-readable output. Use explicit
 Modal command options or profile settings instead of relying on inherited values.
@@ -124,6 +126,14 @@ Look before you copy. These commands read both accounts and change nothing:
 modal-cockpit compare SOURCE DESTINATION --json
 modal-cockpit transfer SOURCE DESTINATION VOLUME --dry-run --json
 ```
+
+For a partial transfer keep the same quoted `--include` and `--exclude`
+patterns in the plan, run and retries. A filtered result covers only the
+selection, not the entire account. `compare SOURCE DESTINATION VOLUME` checks
+only that volume; add `--dest-volume NAME` for a renamed copy. `compare
+--checksum` reads both copies through this computer, even after `--remote`.
+Confirm the extra traffic before using it. It does not repair files or modify
+the resume journal.
 
 Before running a transfer, all of the following must be explicit in the current
 user request or confirmation:
@@ -179,7 +189,8 @@ transfer. Even after successful verification, deletion is a separate destructive
 operation requiring explicit user approval.
 
 Without `--remote`, up to 1 GiB (or one larger file) is staged on local disk at a
-time. If that does not fit, ask where temporary staging should live:
+time, including any prefetched data. `--workers 1` disables prefetch. If that
+does not fit, ask where temporary staging should live:
 
 ```bash
 modal-cockpit transfer SOURCE DESTINATION VOLUME \

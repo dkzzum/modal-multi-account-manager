@@ -3,8 +3,8 @@
 modal-cockpit starts this file with the Python interpreter of the installed Modal CLI, in an
 environment pinned to one account. Only the standard library and ``modal`` may be imported here.
 
-Protocol: one JSON request on stdin, JSON lines on the original stdout. Lines of type ``entries``,
-``file`` and ``progress`` report work as it happens; the last line is ``result`` or ``error``.
+Protocol: one JSON request per line on stdin, JSON lines on the original stdout. Lines of type
+``entries``, ``file`` and ``progress`` report work; each request ends with ``result`` or ``error``.
 Everything the SDK prints goes to stderr.
 """
 
@@ -25,11 +25,12 @@ ENTRY_TYPES = {"FILE": "file", "DIRECTORY": "dir", "SYMLINK": "link", "FIFO": "f
 _out = os.fdopen(os.dup(1), "w", encoding="utf-8")
 os.dup2(2, 1)
 _out_lock = threading.Lock()
+_request_id = None
 
 
 def emit(kind: str, **fields) -> None:
     with _out_lock:
-        _out.write(json.dumps({"type": kind, **fields}, ensure_ascii=True) + "\n")
+        _out.write(json.dumps({"request_id": _request_id, "type": kind, **fields}, ensure_ascii=True) + "\n")
         _out.flush()
 
 
@@ -204,19 +205,22 @@ OPERATIONS = {
 
 
 def main() -> int:
-    try:
-        request = json.loads(sys.stdin.read())
-        operation = OPERATIONS[request["op"]]
-    except Exception as exc:  # noqa: BLE001
-        emit("error", error="request", message=f"bad request: {type(exc).__name__}: {exc}")
-        return 2
-    try:
-        emit("result", data=operation(request))
-        return 0
-    except BaseException as exc:  # noqa: BLE001
-        kind = type(exc).__name__
-        emit("error", error=kind, message=str(exc) or kind)
-        return 1
+    global _request_id
+    for line in sys.stdin.buffer:
+        try:
+            request = json.loads(line)
+            _request_id = request.get("request_id")
+            operation = OPERATIONS[request["op"]]
+        except Exception as exc:  # noqa: BLE001
+            emit("error", error="request", message=f"bad request: {type(exc).__name__}: {exc}")
+            return 2
+        try:
+            emit("result", data=operation(request))
+        except BaseException as exc:  # noqa: BLE001
+            kind = type(exc).__name__
+            emit("error", error=kind, message=str(exc) or kind)
+            return 1
+    return 0
 
 
 if __name__ == "__main__":

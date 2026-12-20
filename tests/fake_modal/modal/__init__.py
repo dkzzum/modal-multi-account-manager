@@ -61,7 +61,10 @@ def _load() -> dict:
 
 
 def _save(state: dict) -> None:
-    _state_path().write_text(json.dumps(state), encoding="utf-8")
+    # The other account may be reading its own files while this account uploads a batch.
+    tmp = _state_path().with_suffix(".pending")
+    tmp.write_text(json.dumps(state), encoding="utf-8")
+    tmp.replace(_state_path())
 
 
 def _log(op: str, **fields) -> None:
@@ -70,6 +73,7 @@ def _log(op: str, **fields) -> None:
         return
     record = {
         "op": op,
+        "pid": os.getpid(),
         "profile": os.environ.get("MODAL_PROFILE"),
         "config_path": os.environ.get("MODAL_CONFIG_PATH"),
         "inherited": sorted(
@@ -253,7 +257,8 @@ class Volume:
         fileobj.flush()
         if progress_cb is not None:
             progress_cb(advance=len(data))
-        if _load().get("hang_download"):
+        hang = _load().get("hang_download")
+        if hang is True or hang == path:
             Path(os.environ["FAKE_MODAL_PID"]).write_text(str(os.getpid()), encoding="utf-8")
             time.sleep(120)
         return len(data)
@@ -300,7 +305,8 @@ class _Function:
         self.function, self.options = function, options
 
     def remote_gen(self, *args, **kwargs):
-        _log("remote_call", function=self.function.__name__, secret_keys=sorted(k for s in self.options.get("secrets", []) for k in s.values))
+        _log("remote_call", function=self.function.__name__, concurrency=args[0].get("concurrency"),
+             secret_keys=sorted(k for s in self.options.get("secrets", []) for k in s.values))
         saved = dict(os.environ)
         mount_dir = tempfile.mkdtemp(prefix="fake-modal-mount-")
         globals_ = self.function.__globals__

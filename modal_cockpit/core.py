@@ -4,11 +4,10 @@ import copy
 import hashlib
 import os
 import shutil
-import subprocess
 import tempfile
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -20,10 +19,15 @@ from .crypto import utc_now
 from .doctor import run_doctor
 from .errors import CockpitError, ConfigError, ExternalCommandError, StoreError
 from .i18n import tr
-from .isolation import CREDENTIAL_ENV_VARS, isolated_environment
+from .isolation import (
+    AUTH_CONFIG_KEYS,
+    AUTH_METHODS,
+    CREDENTIAL_ENV_VARS,
+    isolated_environment,
+)
 from .modal_cli import ModalCli, TokenInfo
 from .modal_sdk import ModalSdk
-from .signals import wait_forwarding_signals
+from .signals import run_forwarding_signals
 from .store import Store, canonical_json_bytes, validate_name
 from .toml_config import (
     LoadedModalConfig,
@@ -39,15 +43,6 @@ from .toml_config import (
 )
 from .transfer import VolumeTransfer
 
-OAUTH_CONFIG_KEYS = (
-    "oauth_refresh_token",
-    "oauth_client_id",
-    "oauth_client_secret",
-    "oauth_jwt_key",
-)
-TOKEN_CONFIG_KEYS = ("token_id", "token_secret")
-AUTH_CONFIG_KEYS = TOKEN_CONFIG_KEYS + OAUTH_CONFIG_KEYS
-
 
 @dataclass
 class SwitchResult:
@@ -60,6 +55,13 @@ class SwitchResult:
     verification: TokenInfo | None = None
 
 
+@dataclass(frozen=True)
+class _PreparedProfile:
+    name: str
+    config_path: Path
+    section: dict[str, Any] = field(repr=False)
+
+
 class ModalCockpit:
     def __init__(self, store_home: Path, config_path: Path):
         self.store = Store(store_home)
@@ -67,7 +69,7 @@ class ModalCockpit:
         self.modal = ModalCli(self)
         self.sdk = ModalSdk(self.modal)
         self.volumes = VolumeTransfer(self.sdk, self.store)
-        self._prepared: dict[str, tuple[str, dict[str, Any]]] | None = None
+        self._prepared: dict[str, _PreparedProfile] | None = None
 
     def _load_config(self) -> LoadedModalConfig:
         return load_modal_config(self.config_path)
@@ -145,8 +147,8 @@ class ModalCockpit:
             live_valid = False
         if live_valid and (self._has_auth(live) or not self._has_auth(snapshot)):
             return live, True
-        snapshot_is_oauth = any(key in snapshot for key in OAUTH_CONFIG_KEYS)
-        candidates = (OAUTH_CONFIG_KEYS, TOKEN_CONFIG_KEYS) if snapshot_is_oauth else (TOKEN_CONFIG_KEYS, OAUTH_CONFIG_KEYS)
+        # Prefer the snapshot's credential type when the live profile mixes several.
+        candidates = sorted(AUTH_METHODS.values(), key=lambda keys: not any(key in snapshot for key in keys))
         for keep in candidates:
             if not any(key in live for key in keep):
                 continue
@@ -251,21 +253,32 @@ class ModalCockpit:
                         bound_profile=existing.get("modal_profile"),
                     )
                 )
-            return self.store.save_account(alias, profile, section_without_active(cfg.data[profile]), keep_identity=False)
+            section = section_without_active(cfg.data[profile])
+            self._validate_auth_section(section)
+            return self.store.save_account(alias, profile, section, keep_identity=False)
 
     @staticmethod
     def _validate_auth_section(section: dict[str, Any]) -> None:
-        token_present = any(key in section for key in TOKEN_CONFIG_KEYS)
-        oauth_present = any(key in section for key in OAUTH_CONFIG_KEYS)
-        if token_present and oauth_present:
-            raise StoreError(tr("Modal does not allow token and OAuth credentials in the same profile"))
-        if token_present and not all(isinstance(section.get(key), str) and section.get(key) for key in TOKEN_CONFIG_KEYS):
+        present = [kind for kind, keys in AUTH_METHODS.items() if any(key in section for key in keys)]
+        if len(present) > 1:
+            raise StoreError(tr("Modal does not allow multiple credential types in the same profile"))
+        if not present:
+            return
+
+        def complete(keys: tuple[str, ...]) -> bool:
+            return all(isinstance(section.get(key), str) and section[key].strip() for key in keys)
+
+        kind = present[0]
+        if kind == "token" and not complete(AUTH_METHODS[kind]):
             raise StoreError(tr("token_id and token_secret must both be set and non-empty"))
-        if oauth_present:
-            required = ("oauth_refresh_token", "oauth_client_id")
-            if not all(isinstance(section.get(key), str) and section.get(key) for key in required):
+        if kind == "access-token" and not complete(AUTH_METHODS[kind]):
+            raise StoreError(tr("access_token must be a non-empty string"))
+        if kind == "oidc" and not complete(AUTH_METHODS[kind]):
+            raise StoreError(tr("oidc_token_file and oidc_trust_id must both be set and non-empty"))
+        if kind == "oauth":
+            if not complete(("oauth_refresh_token", "oauth_client_id")):
                 raise StoreError(tr("an OAuth profile must contain oauth_refresh_token and oauth_client_id"))
-            if not (section.get("oauth_client_secret") or section.get("oauth_jwt_key")):
+            if not (complete(("oauth_client_secret",)) or complete(("oauth_jwt_key",))):
                 raise StoreError(tr("an OAuth profile must contain oauth_client_secret or oauth_jwt_key"))
 
     def _merge_authenticated_section(
@@ -354,15 +367,17 @@ class ModalCockpit:
 
     @contextmanager
     def _prepared_view(self, profiles: dict[str, tuple[str, dict[str, Any]]]) -> Iterator[ModalCockpit]:
-        """Give Modal only the resolved profiles, without repairing or syncing the user's config."""
-        doc = tomlkit.document()
-        for profile, section in profiles.values():
-            upsert_profile_section(doc, profile, section)
+        """Give each preview process only its own profile, without syncing the user's config."""
         with tempfile.TemporaryDirectory(prefix="profile-check-", dir=self.store.root) as directory:
-            path = Path(directory) / "modal.toml"
-            write_text_atomic(path, render_toml(doc), mode=0o600)
-            view = ModalCockpit(self.store.root, path)
-            view._prepared = profiles
+            prepared = {}
+            for index, (alias, (profile, section)) in enumerate(profiles.items()):
+                doc = tomlkit.document()
+                upsert_profile_section(doc, profile, section)
+                path = Path(directory) / f"profile-{index}.toml"
+                write_text_atomic(path, render_toml(doc), mode=0o600)
+                prepared[alias] = _PreparedProfile(profile, path, section)
+            view = ModalCockpit(self.store.root, next(iter(prepared.values())).config_path)
+            view._prepared = prepared
             view.volumes.local_batch_bytes = self.volumes.local_batch_bytes
             view.volumes.local_batch_files = self.volumes.local_batch_files
             yield view
@@ -663,13 +678,14 @@ class ModalCockpit:
         }
 
     def build_exec_environment(self, alias: str, *, keep_credential_env: bool = False) -> dict[str, str]:
-        return isolated_environment(self.account_profile(alias), self.config_path, keep_credential_env=keep_credential_env)
+        path = self._prepared[alias].config_path if self._prepared is not None else self.config_path
+        return isolated_environment(self.account_profile(alias), path, keep_credential_env=keep_credential_env)
 
     def account_secrets(self, alias: str) -> list[str]:
         """Credential values of an account, longest first, for redacting Modal CLI output."""
 
         try:
-            section = self._prepared[alias][1] if self._prepared is not None else self.store.load_account(alias)["section"]
+            section = self._prepared[alias].section if self._prepared is not None else self.store.load_account(alias)["section"]
         except CockpitError:
             section = {}
         return sorted(
@@ -719,7 +735,7 @@ class ModalCockpit:
 
     def account_profile(self, alias: str) -> str:
         if self._prepared is not None:
-            return self._prepared[alias][0]
+            return self._prepared[alias].name
         return self.store.load_account(alias)["modal_profile"]
 
     def account_token(self, alias: str) -> tuple[str, str] | None:
@@ -737,14 +753,13 @@ class ModalCockpit:
         self.ensure_profile_present(alias)
         env = self.build_exec_environment(alias, keep_credential_env=keep_credential_env)
         try:
-            process = subprocess.Popen(list(command), env=env)
+            returncode = run_forwarding_signals(command, env)
         except FileNotFoundError as exc:
             raise ExternalCommandError(tr("command not found: {command!r}", command=command[0]), exit_code=127) from exc
         except PermissionError as exc:
             raise ExternalCommandError(tr("command is not executable: {command!r}", command=command[0]), exit_code=126) from exc
         except OSError as exc:
             raise ExternalCommandError(tr("failed to run command {command!r}: {exc}", command=command[0], exc=exc), exit_code=126) from exc
-        returncode = wait_forwarding_signals(process)
         return 128 + abs(returncode) if returncode < 0 else returncode
 
 
@@ -875,7 +890,7 @@ class ModalCockpit:
     def compare(self, source_alias: str, destination_alias: str, **options: Any) -> dict[str, Any]:
         """Report what the source account has that the destination lacks; see ``compare_accounts``."""
 
-        with self._prepared_view(self._preview_profiles(source_alias, destination_alias)) as view:
+        with self._prepared_view(self._preview_profiles(source_alias, destination_alias)) as view, view.sdk.session():
             return compare_accounts(view, source_alias, destination_alias, **options)
 
     def doctor(self, *, fix_permissions: bool = False, online: bool = False) -> list[dict[str, str]]:

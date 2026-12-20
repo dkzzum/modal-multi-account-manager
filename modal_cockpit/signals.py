@@ -6,6 +6,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from typing import Any
 
 FORWARDED_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
@@ -16,13 +17,14 @@ def report(signum, frame):
     os.write(1, bytes([signum]))
 for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
     signal.signal(signum, report)
+os.write(1, b"R")
 while os.read(0, 1):
     pass
 """
 
 
-def wait_forwarding_signals(process: subprocess.Popen[Any]) -> int:
-    """Wait for the command, delivering every stop request to it exactly once.
+def run_forwarding_signals(command: Sequence[str], env: dict[str, str]) -> int:
+    """Start and wait for the command, delivering every stop request to it exactly once.
 
     Ctrl-C and other signals aimed at the whole process group reach the command directly, and a
     second copy would turn Modal's graceful shutdown into a forced one that leaves the app running.
@@ -40,6 +42,9 @@ def wait_forwarding_signals(process: subprocess.Popen[Any]) -> int:
     except OSError:
         canary = None
     reported = bytearray()
+    ready = False
+    process: subprocess.Popen[bytes] | None = None
+    pending: list[int] = []
 
     def terminal_delivers(signum: int) -> bool:
         if signum != signal.SIGINT:
@@ -56,7 +61,7 @@ def wait_forwarding_signals(process: subprocess.Popen[Any]) -> int:
             os.close(tty)
 
     def group_received(signum: int) -> bool:
-        if canary is None or canary.stdout is None:
+        if not ready or canary is None or canary.stdout is None:
             return terminal_delivers(signum)
         deadline = time.monotonic() + 0.3
         while signum not in reported:
@@ -71,16 +76,25 @@ def wait_forwarding_signals(process: subprocess.Popen[Any]) -> int:
         return True
 
     def forward(signum: int, _frame: Any) -> None:
-        if process.poll() is None and not group_received(signum):
+        if process is None:
+            pending.append(signum)
+        elif process.poll() is None and not group_received(signum):
             process.send_signal(signum)
 
     previous: dict[int, Any] = {}
     try:
-        for signum in FORWARDED_SIGNALS:
-            previous[signum] = signal.signal(signum, forward)
-    except ValueError:
-        pass
-    try:
+        if canary is not None and canary.stdout is not None:
+            readable, _, _ = select.select([canary.stdout], [], [], 5)
+            ready = bool(readable) and os.read(canary.stdout.fileno(), 1) == b"R"
+        # The child can become ready before Popen returns, especially under load.
+        try:
+            for signum in FORWARDED_SIGNALS:
+                previous[signum] = signal.signal(signum, forward)
+        except ValueError:
+            pass  # Embedded callers may be outside Python's main thread.
+        process = subprocess.Popen(list(command), env=env)
+        for signum in pending:
+            forward(signum, None)
         return process.wait()
     finally:
         for signum, handler in previous.items():

@@ -25,7 +25,7 @@ import signal
 import sys
 import tempfile
 import threading
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 
 import modal
 
@@ -94,7 +94,7 @@ def until_done(futures, counter: list):
 
     pending = set(futures)
     while pending:
-        finished, pending = wait(pending, timeout=2.0, return_when=FIRST_COMPLETED)
+        finished, pending = wait(pending, timeout=2.0, return_when=FIRST_EXCEPTION)
         yield {"type": "progress", "bytes": counter[0]}
         for future in finished:
             future.result()
@@ -111,7 +111,7 @@ def hash_remote(volume, path: str) -> tuple[int, str]:
 
 @app.function(**function_options())
 def copy_files(job: dict):
-    """Copy one batch into the mounted destination volume; yields progress and one result per file."""
+    """Copy one batch into the mounted destination volume and stream bounded result pages."""
 
     client = modal.Client.from_credentials(os.environ[TOKEN_ID_ENV], os.environ[TOKEN_SECRET_ENV])
     source = modal.Volume.from_name(
@@ -189,8 +189,10 @@ def copy_files(job: dict):
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
 
-    for index in range(len(files)):
-        yield {"type": "file", "index": index, **results[index]}
+    # Each yield crosses the network. Preserve request order without one round trip per file.
+    for start in range(0, len(files), 256):
+        end = min(start + 256, len(files))
+        yield {"type": "results", "start": start, "items": [results[i] for i in range(start, end)]}
 
 
 def with_watchdog(events):
@@ -234,14 +236,17 @@ def main() -> int:
     try:
         common = {
             key: REQUEST.get(key)
-            for key in ("source_volume", "source_environment", "destination_volume", "destination_environment", "verify", "verify_full")
+            for key in (
+                "source_volume", "source_environment", "destination_volume", "destination_environment",
+                "verify", "verify_full", "concurrency",
+            )
         }
         done = 0
         with modal.enable_output(), app.run(environment_name=REQUEST.get("destination_environment") or None):
             for number, files in enumerate(REQUEST["batches"]):
                 job = {**common, "files": files, "directories": REQUEST.get("directories") if number == 0 else []}
                 for event in with_watchdog(copy_files.remote_gen(job)):
-                    if event["type"] in ("file", "prepared"):
+                    if event["type"] in ("results", "prepared"):
                         emit(event["type"], batch=number, **{key: value for key, value in event.items() if key != "type"})
                     elif event["type"] == "progress":
                         emit("progress", bytes=event["bytes"])

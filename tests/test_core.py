@@ -438,6 +438,46 @@ def test_build_exec_environment_scrubbed_transport_overrides(cockpit, monkeypatc
         assert name not in env
 
 
+def test_access_oidc_and_extra_ca_overrides_are_not_inherited(cockpit, monkeypatch):
+    cockpit.add_token_account("alpha", profile=None, token_id="id", token_secret="secret")
+    credentials = {"MODAL_ACCESS_TOKEN", "MODAL_OIDC_TOKEN_FILE", "MODAL_OIDC_TRUST_ID"}
+    transport = {"MODAL_EXTRA_CA_CERT_FILE", "MODAL_EXTRA_CA_CERT_DIR"}
+    for name in credentials | transport:
+        monkeypatch.setenv(name, "test-override")
+    inherited = set(cockpit.build_exec_environment("alpha"))
+    assert not (credentials | transport) & inherited
+    kept = set(cockpit.build_exec_environment("alpha", keep_credential_env=True))
+    assert credentials <= kept and not transport & kept
+    assert cockpit.current_status()["env_credentials_override"]
+
+
+@pytest.mark.parametrize(("kind", "credentials"), [
+    ("access-token", {"access_token": "sample-short-lived-value"}),
+    ("oidc", {"oidc_token_file": "/test/identity", "oidc_trust_id": "sample-trust"}),
+])
+def test_new_modal_credentials_are_recovered_redacted_and_replaced_as_a_group(cockpit, kind, credentials):
+    saved = cockpit.import_profile_section("alpha", profile=None, section={**credentials, "environment": "dev"}, reason="test")
+    assert saved["auth_type"] == kind
+    assert all(value not in cockpit.modal.redact_for_alias(str(credentials), "alpha") for value in credentials.values())
+    cockpit.config_path.write_text('[alpha]\noidc_token_file = "orphan"\nenvironment = "new"\n')
+    cockpit.switch("alpha")
+    assert read_toml(cockpit.config_path)["alpha"] == {**credentials, "environment": "new", "active": True}
+    cockpit.add_token_account("alpha", profile=None, token_id="id", token_secret="secret")
+    assert not credentials.keys() & read_toml(cockpit.config_path)["alpha"].keys()
+
+
+@pytest.mark.parametrize("credentials", [
+    {"oidc_token_file": "missing-trust"},
+    {"oidc_trust_id": "missing-file"},
+    {"access_token": ""},
+    {"access_token": "test-value", "token_id": "id", "token_secret": "secret"},
+])
+def test_new_modal_credentials_reject_incomplete_or_mixed_imports(cockpit, credentials):
+    with pytest.raises(StoreError):
+        cockpit.import_profile_section("alpha", profile=None, section=credentials, reason="test")
+    assert not cockpit.config_path.exists()
+
+
 def test_remove_account_does_not_require_decrypting_corrupted_snapshot(cockpit):
     cockpit.add_token_account("alpha", profile=None, token_id="ak-alpha", token_secret="as-alpha", activate=True)
     account_path = cockpit.store.account_path("alpha")
