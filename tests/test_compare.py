@@ -93,7 +93,7 @@ def test_reports_everything_the_destination_lacks(accounts, fake_modal, capsys):
     text = capsys.readouterr().out
     assert "missing in new: absent (1 files, 1 B)" in text
     assert "incomplete in new: partial (3 files, 6 B); 1 files missing, 1 files of another size" in text
-    assert "copy them with: modal-multi-account-manager transfer old new absent partial" in text
+    assert "copy them with: mmam transfer old new absent partial" in text
     assert "missing in new: api-key" in text and "Modal does not reveal secret values" in text
     assert "missing in new: web" in text and "missing in new: staging" in text
     assert "new does not have everything old has yet" in text

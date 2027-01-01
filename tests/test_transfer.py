@@ -451,7 +451,7 @@ def test_foreign_data_in_the_destination_needs_force(manager, fake_modal):
     destination = {"a.txt": "someone else's", "theirs.txt": "keep me"}
     fake_modal.write(volumes(alpha={"data": dict(FILES)}, beta={"data": dict(destination)}))
 
-    with pytest.raises(AccountManagerError, match=r"already has data that modal-multi-account-manager did not copy \(2 files"):
+    with pytest.raises(AccountManagerError, match=r"already has data that mmam did not copy \(2 files"):
         manager.transfer_volume("alpha", "beta", "data")
     assert fake_modal.volumes("beta") == {"data": destination}
     assert fake_modal.log("download", "upload") == []
@@ -1232,7 +1232,7 @@ def test_cli_dry_run_needs_no_confirmation_and_says_when_force_is_required(manag
     assert main(cli(manager, "transfer", "alpha", "beta", "data", "--dry-run", "--remote")) == 2
     blocked = capsys.readouterr().out
     assert "plan: data -> data (inside Modal)" in blocked
-    assert "blocked:        the destination has 1 files that modal-multi-account-manager did not copy" in blocked
+    assert "blocked:        the destination has 1 files that mmam did not copy" in blocked
     assert fake_modal.read() == before
 
 

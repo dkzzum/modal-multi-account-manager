@@ -142,7 +142,7 @@ def upsert_profile_section(
     if isinstance(existing, OutOfOrderTableProxy):
         raise ConfigError(
             tr(
-                "profile {profile!r} is written with dotted keys or split tables; modal-multi-account-manager cannot "
+                "profile {profile!r} is written with dotted keys or split tables; mmam cannot "
                 "rewrite such a section safely, put it in one regular [{profile}] section",
                 profile=profile,
             )

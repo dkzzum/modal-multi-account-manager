@@ -216,7 +216,7 @@ def cmd_exec(args: argparse.Namespace) -> int:
     if command and command[0] == "--":
         command = command[1:]
     if not command:
-        raise AccountManagerError(tr("usage: modal-multi-account-manager exec ACCOUNT -- COMMAND [ARGS...]"))
+        raise AccountManagerError(tr("usage: mmam exec ACCOUNT -- COMMAND [ARGS...]"))
     return manager.exec(args.alias, command, keep_credential_env=keep_env)
 
 
@@ -406,7 +406,7 @@ def print_plan(item: dict[str, Any]) -> None:
     if item["needs_force"]:
         print(
             tr(
-                "  blocked:        the destination has {count} files that modal-multi-account-manager did not copy; --force "
+                "  blocked:        the destination has {count} files that mmam did not copy; --force "
                 "would overwrite {conflicts} of them and keep the rest",
                 count=item["conflicting_files"] + item["foreign_files"],
                 conflicts=item["conflicting_files"],
@@ -483,7 +483,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
         options.append("--verify-full" if args.checksum else "--verify")
         print(
             tr(
-                "  copy them with: modal-multi-account-manager transfer {source} {destination} {names}",
+                "  copy them with: mmam transfer {source} {destination} {names}",
                 source=shlex.quote(source),
                 destination=shlex.quote(destination),
                 names=shlex.join([*unfinished, *options]),
@@ -612,7 +612,7 @@ def add_file_options(parser: argparse.ArgumentParser) -> None:
 
 def make_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="modal-multi-account-manager",
+        prog="mmam",
         description=tr("Manage Modal CLI accounts, run commands per account, and copy volumes between accounts."),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -781,10 +781,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         set_language(resolve_language(_language_option(arguments)))
     except AccountManagerError as exc:
-        print(tr("modal-multi-account-manager: error: {message}", message=exc), file=sys.stderr)
+        print(tr("mmam: error: {message}", message=exc), file=sys.stderr)
         return 2
     if os.name != "posix":
-        print(tr("modal-multi-account-manager: error: {message}", message=tr("currently supported only on POSIX systems")), file=sys.stderr)
+        print(tr("mmam: error: {message}", message=tr("currently supported only on POSIX systems")), file=sys.stderr)
         return 2
     parser = make_parser()
     args = parser.parse_args(arguments)
@@ -809,13 +809,13 @@ def _run(args: argparse.Namespace) -> int:
     try:
         return int(args.func(args) or 0)
     except ExternalCommandError as exc:
-        print(tr("modal-multi-account-manager: error: {message}", message=exc), file=sys.stderr)
+        print(tr("mmam: error: {message}", message=exc), file=sys.stderr)
         return exc.exit_code
     except AccountManagerError as exc:
-        print(tr("modal-multi-account-manager: error: {message}", message=exc), file=sys.stderr)
+        print(tr("mmam: error: {message}", message=exc), file=sys.stderr)
         return 2
     except KeyboardInterrupt:
-        print(tr("modal-multi-account-manager: interrupted"), file=sys.stderr)
+        print(tr("mmam: interrupted"), file=sys.stderr)
         return 130
     except BrokenPipeError:
         devnull = os.open(os.devnull, os.O_WRONLY)

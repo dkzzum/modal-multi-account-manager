@@ -85,9 +85,9 @@ class TransferPlan:
     skipped_files: int = 0
     skipped_bytes: int = 0
     conflicts: list[str] = field(default_factory=list)
-    """Source paths the destination already has, in files modal-multi-account-manager did not copy."""
+    """Source paths the destination already has, in files mmam did not copy."""
     foreign: list[str] = field(default_factory=list)
-    """Destination-only files modal-multi-account-manager did not copy."""
+    """Destination-only files mmam did not copy."""
     staging_bytes: int = 0
     local_batches: list[LocalBatch] = field(default_factory=list)
 
@@ -133,7 +133,7 @@ class TransferPlan:
 
 
 class TransferState:
-    """What modal-multi-account-manager has copied into one destination volume, kept encrypted in the store.
+    """What mmam has copied into one destination volume, kept encrypted in the store.
 
     Keep in-flight writes separate: even a fully staged batch is not proof of a successful upload.
     After a crash the destination may still hold the previous confirmed revision.
@@ -480,7 +480,7 @@ class VolumeTransfer:
             names = plan.conflicts or plan.foreign
             raise AccountManagerError(
                 tr(
-                    "destination volume {destination_volume!r} already has data that modal-multi-account-manager did not copy "
+                    "destination volume {destination_volume!r} already has data that mmam did not copy "
                     "({count} files, for example {names}); use --force to merge/overwrite or choose --dest-volume",
                     destination_volume=plan.destination_volume,
                     count=len(plan.conflicts) + len(plan.foreign),

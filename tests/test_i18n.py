@@ -79,17 +79,17 @@ def test_translations_are_really_russian():
 
 def test_english_is_the_default_and_russian_is_selectable():
     assert i18n.get_language() == "en"
-    assert tr("account {alias!r} not found in modal-multi-account-manager", alias="x") == "account 'x' not found in modal-multi-account-manager"
+    assert tr("account {alias!r} not found in mmam", alias="x") == "account 'x' not found in mmam"
     i18n.set_language("ru")
-    assert tr("account {alias!r} not found in modal-multi-account-manager", alias="x") == "аккаунт 'x' не найден в modal-multi-account-manager"
+    assert tr("account {alias!r} not found in mmam", alias="x") == "аккаунт 'x' не найден в mmam"
     assert tr("not in the catalog {value}", value=1) == "not in the catalog 1"
 
 
 def test_core_errors_follow_the_selected_language(manager):
-    with pytest.raises(StoreError, match="not found in modal-multi-account-manager"):
+    with pytest.raises(StoreError, match="not found in mmam"):
         manager.switch("ghost")
     i18n.set_language("ru")
-    with pytest.raises(StoreError, match="не найден в modal-multi-account-manager"):
+    with pytest.raises(StoreError, match="не найден в mmam"):
         manager.switch("ghost")
 
 
@@ -124,10 +124,10 @@ def run(tmp_path: Path, *args: str) -> list[str]:
 
 def test_cli_output_and_errors_in_both_languages(tmp_path: Path, capsys, monkeypatch):
     assert main(run(tmp_path, "switch", "ghost")) == 2
-    assert "modal-multi-account-manager: error: account 'ghost' not found in modal-multi-account-manager" in capsys.readouterr().err
+    assert "mmam: error: account 'ghost' not found in mmam" in capsys.readouterr().err
 
     assert main(["--lang", "ru", *run(tmp_path, "switch", "ghost")]) == 2
-    assert "modal-multi-account-manager: ошибка: аккаунт 'ghost' не найден в modal-multi-account-manager" in capsys.readouterr().err
+    assert "mmam: ошибка: аккаунт 'ghost' не найден в mmam" in capsys.readouterr().err
 
     monkeypatch.setenv("MODAL_MULTI_ACCOUNT_MANAGER_LANG", "ru")
     assert main(run(tmp_path, "list")) == 0

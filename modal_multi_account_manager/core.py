@@ -408,7 +408,7 @@ class ModalMultiAccountManager:
             raise ExternalCommandError(
                 tr(
                     "verify: the credentials belong to workspace {current}, but account {alias!r} was {recorded}; if "
-                    "that is intended, accept it with `modal-multi-account-manager capture {alias} --profile {profile}`",
+                    "that is intended, accept it with `mmam capture {alias} --profile {profile}`",
                     current=info.workspace, alias=alias, recorded=meta.get("workspace"), profile=profile,
                 ), exit_code=1,
             )
@@ -477,7 +477,7 @@ class ModalMultiAccountManager:
         alias = validate_name(alias, label=tr("account name"))
         if self._prepared is not None:
             if alias not in self._prepared:
-                raise StoreError(tr("account {alias!r} not found in modal-multi-account-manager", alias=alias))
+                raise StoreError(tr("account {alias!r} not found in mmam", alias=alias))
             return False
         with self.store.lock():
             account = self.store.load_account(alias)
@@ -572,7 +572,7 @@ class ModalMultiAccountManager:
         with self.store.lock():
             metadata = self.store.load_index()["accounts"].get(alias)
             if metadata is None:
-                raise StoreError(tr("account {alias!r} not found in modal-multi-account-manager", alias=alias))
+                raise StoreError(tr("account {alias!r} not found in mmam", alias=alias))
             modal_profile = metadata.get("modal_profile")
             if not isinstance(modal_profile, str):
                 raise StoreError(tr("metadata of account {alias!r} is damaged", alias=alias))
@@ -712,7 +712,7 @@ class ModalMultiAccountManager:
         index = self.store.load_index()
         meta = index["accounts"].get(alias)
         if meta is None:
-            raise StoreError(tr("account {alias!r} not found in modal-multi-account-manager", alias=alias))
+            raise StoreError(tr("account {alias!r} not found in mmam", alias=alias))
         recorded = meta.get("workspace")
         changed = bool(info.workspace_id and meta.get("workspace_id") and meta["workspace_id"] != info.workspace_id)
         if not changed and info.workspace_id:

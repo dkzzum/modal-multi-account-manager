@@ -381,7 +381,7 @@ def test_config_symlink_is_preserved(tmp_path: Path):
 def test_exec_missing_command_is_expected_error(manager):
     manager.add_token_account("alpha", profile=None, token_id="ak-alpha", token_secret="as-alpha", activate=True)
     with pytest.raises(ExternalCommandError):
-        manager.exec("alpha", ["definitely-not-a-real-modal-multi-account-manager-test-command"])
+        manager.exec("alpha", ["definitely-not-a-real-mmam-test-command"])
 
 
 def test_current_status_distinguishes_file_and_env_profile(manager, monkeypatch):
@@ -1249,13 +1249,13 @@ def test_doctor_says_whether_the_command_is_on_path_and_in_which_version(manager
     assert missing["level"] == "ok", "running from a checkout is not a fault"
     assert "is not on PATH" in missing["message"] and "uv tool install git+https://github.com/dkzzum/modal-multi-account-manager" in missing["message"]
 
-    installed = bin_dir / "modal-multi-account-manager"
-    installed.write_text(f"#!/bin/sh\necho 'modal-multi-account-manager {modal_multi_account_manager.__version__}'\n", encoding="utf-8")
+    installed = bin_dir / "mmam"
+    installed.write_text(f"#!/bin/sh\necho 'mmam {modal_multi_account_manager.__version__}'\n", encoding="utf-8")
     installed.chmod(0o755)
     same = command_check(manager)
     assert same["level"] == "ok" and str(installed) in same["message"]
 
-    installed.write_text("#!/bin/sh\necho 'modal-multi-account-manager 0.2.2'\n", encoding="utf-8")
+    installed.write_text("#!/bin/sh\necho 'mmam 0.2.2'\n", encoding="utf-8")
     other = command_check(manager)
     assert other["level"] == "warn"
     assert "is version 0.2.2, but this one is " + modal_multi_account_manager.__version__ in other["message"]

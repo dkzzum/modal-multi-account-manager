@@ -1,20 +1,20 @@
 # Agent instructions for Modal Multi-Account Manager
 
 These instructions are for coding agents working on behalf of a user who manages
-multiple Modal accounts with `modal-multi-account-manager`. Copy this file into the root of any
+multiple Modal accounts with `mmam`. Copy this file into the root of any
 repository where an agent should use Modal, or merge the relevant sections into
 that repository's existing `AGENTS.md`.
 
 ## Core rule
 
-For every account-bound Modal CLI operation, prefer `modal-multi-account-manager exec` over
+For every account-bound Modal CLI operation, prefer `mmam exec` over
 running bare `modal`:
 
 ```bash
-modal-multi-account-manager exec ACCOUNT -- modal app list
+mmam exec ACCOUNT -- modal app list
 ```
 
-`modal-multi-account-manager exec` pins the correct Modal profile and config path for that one
+`mmam exec` pins the correct Modal profile and config path for that one
 subprocess. This avoids accidental use of the wrong account when several agents,
 terminals or jobs are active at the same time.
 
@@ -27,24 +27,24 @@ directly because it does not depend on the selected account.
 Before choosing an account, inspect the managed account list:
 
 ```bash
-modal-multi-account-manager list --json
-modal-multi-account-manager current --json
-modal-multi-account-manager doctor --strict --json
+mmam list --json
+mmam current --json
+mmam doctor --strict --json
 ```
 
-`modal-multi-account-manager doctor --online --strict --json` also asks Modal whether each account's
+`mmam doctor --online --strict --json` also asks Modal whether each account's
 credentials are accepted and still belong to the workspace recorded for that account.
 Run it before a migration, or when a command fails with an authentication error.
 
-Use the exact account alias from `modal-multi-account-manager list`; do not guess aliases. If
+Use the exact account alias from `mmam list`; do not guess aliases. If
 no suitable managed account exists, stop and ask the user which account to use or
 ask them to configure one. Do not create, capture or login an account on your own
 initiative.
 
-If `modal-multi-account-manager` is not on `PATH`, do not assume that bare `modal` is an
+If `mmam` is not on `PATH`, do not assume that bare `modal` is an
 acceptable fallback. Ask the user how it is installed, or use the installation
 method they approve. In a source checkout it may be available as
-`.venv/bin/modal-multi-account-manager` or as `python -m modal_multi_account_manager` with the checkout on
+`.venv/bin/mmam` or as `python -m modal_multi_account_manager` with the checkout on
 `PYTHONPATH`.
 
 ## Command pattern
@@ -52,17 +52,17 @@ method they approve. In a source checkout it may be available as
 Examples:
 
 ```bash
-modal-multi-account-manager exec ACCOUNT -- modal app list
-modal-multi-account-manager exec ACCOUNT -- modal volume list
-modal-multi-account-manager exec ACCOUNT -- modal deploy path/to/app.py
-modal-multi-account-manager exec ACCOUNT -- modal run path/to/job.py
+mmam exec ACCOUNT -- modal app list
+mmam exec ACCOUNT -- modal volume list
+mmam exec ACCOUNT -- modal deploy path/to/app.py
+mmam exec ACCOUNT -- modal run path/to/job.py
 ```
 
 For shell pipelines or redirection, use an explicit shell inside `exec` and be
 careful with quoting:
 
 ```bash
-modal-multi-account-manager exec ACCOUNT -- sh -c 'modal app list | head'
+mmam exec ACCOUNT -- sh -c 'modal app list | head'
 ```
 
 Prefer several short `exec` commands over changing global account state. This is
@@ -83,7 +83,7 @@ Do not set credential overrides yourself:
 - `MODAL_ACCESS_TOKEN`, `MODAL_OIDC_TOKEN_FILE`, `MODAL_OIDC_TRUST_ID`
 - Modal OAuth token environment variables
 
-Do not pass `--keep-env` to `modal-multi-account-manager exec` unless the user explicitly asks
+Do not pass `--keep-env` to `mmam exec` unless the user explicitly asks
 for it. The default behavior intentionally strips credential overrides plus
 transport overrides (`MODAL_ENVIRONMENT`, `MODAL_SERVER_URL`, `MODAL_STREAMS_URL`,
 `MODAL_OVERRIDE_HEADERS`, `MODAL_DISABLE_API_PROXY`, `MODAL_IS_REMOTE`,
@@ -92,39 +92,39 @@ container runtime variables (`MODAL_TASK_ID`, `MODAL_SYNC_ENTRYPOINT` and simila
 and terminal-forcing variables that can corrupt machine-readable output. Use explicit
 Modal command options or profile settings instead of relying on inherited values.
 Do not use a login shell such as `sh -lc` inside `exec`; shell startup files can
-reintroduce the overrides that modal-multi-account-manager just removed.
+reintroduce the overrides that mmam just removed.
 
 Do not set `MODAL_PROFILE` or `MODAL_CONFIG_PATH` manually for normal Modal
-operations; `modal-multi-account-manager exec` sets the correct values for the subprocess.
+operations; `mmam exec` sets the correct values for the subprocess.
 
 ## Global switching
 
 Avoid global switching. Use per-command isolation instead:
 
 ```bash
-modal-multi-account-manager exec ACCOUNT -- modal app list
+mmam exec ACCOUNT -- modal app list
 ```
 
-Use `modal-multi-account-manager switch ACCOUNT` only when the user explicitly asks to change
+Use `mmam switch ACCOUNT` only when the user explicitly asks to change
 the persistent active account. If a task genuinely requires a temporary global
 switch, first record the current account, perform the minimum necessary work,
 restore the original account in a finally-style cleanup step, and verify with
-`modal-multi-account-manager current --json`.
+`mmam current --json`.
 
 Never use global switching as a convenience substitute for `exec` in automated
 agent workflows.
 
 ## Volume transfer safety
 
-`modal-multi-account-manager transfer` copies Modal Volume data between accounts. It can be slow,
+`mmam transfer` copies Modal Volume data between accounts. It can be slow,
 it can cost money, and with `--force` it overwrites destination files. Treat it as a
 production data migration, not as a routine test command.
 
 Look before you copy. These commands read both accounts and change nothing:
 
 ```bash
-modal-multi-account-manager compare SOURCE DESTINATION --json
-modal-multi-account-manager transfer SOURCE DESTINATION VOLUME --dry-run --json
+mmam compare SOURCE DESTINATION --json
+mmam transfer SOURCE DESTINATION VOLUME --dry-run --json
 ```
 
 For a partial transfer keep the same quoted `--include` and `--exclude`
@@ -150,8 +150,8 @@ user request or confirmation:
 Default to verification:
 
 ```bash
-modal-multi-account-manager transfer SOURCE DESTINATION VOLUME --verify --yes
-modal-multi-account-manager transfer SOURCE DESTINATION VOLUME_A VOLUME_B --verify --yes
+mmam transfer SOURCE DESTINATION VOLUME --verify --yes
+mmam transfer SOURCE DESTINATION VOLUME_A VOLUME_B --verify --yes
 ```
 
 Use `--all-volumes` only when the user explicitly asks to copy every volume.
@@ -162,7 +162,7 @@ destination account. Never choose it on your own to make a transfer faster.
 
 Do not use `--force` or `--no-resume` unless the user explicitly authorizes
 overwriting or merging destination files in the current conversation. If a transfer
-stops because the destination has data that modal-multi-account-manager did not copy, do not retry
+stops because the destination has data that mmam did not copy, do not retry
 with `--force` on your own; report it and ask what to do.
 
 After an interruption, retry the same command. An uncertain write is checked
@@ -193,13 +193,13 @@ time, including any prefetched data. `--workers 1` disables prefetch. If that
 does not fit, ask where temporary staging should live:
 
 ```bash
-modal-multi-account-manager transfer SOURCE DESTINATION VOLUME \
+mmam transfer SOURCE DESTINATION VOLUME \
   --staging-dir /path/to/large/disk \
   --verify \
   --yes
 ```
 
-Volumes are not the whole account. After a transfer, `modal-multi-account-manager compare SOURCE
+Volumes are not the whole account. After a transfer, `mmam compare SOURCE
 DESTINATION` shows the secrets, deployed apps and environments the destination still
 lacks. Secret values cannot be read from Modal: ask the user for them, never guess.
 
@@ -210,16 +210,16 @@ the interactive setup command themselves. Do not ask the user to paste token
 values into chat. Suitable user-side commands are:
 
 ```bash
-modal-multi-account-manager login ACCOUNT --activate
-modal-multi-account-manager add ACCOUNT
-modal-multi-account-manager capture ACCOUNT
+mmam login ACCOUNT --activate
+mmam add ACCOUNT
+mmam capture ACCOUNT
 ```
 
 After setup, verify state without printing secrets:
 
 ```bash
-modal-multi-account-manager list
-modal-multi-account-manager doctor --strict
+mmam list
+mmam doctor --strict
 ```
 
 ## Health checks and troubleshooting
@@ -227,9 +227,9 @@ modal-multi-account-manager doctor --strict
 When Modal behavior looks wrong, check the account selection before retrying:
 
 ```bash
-modal-multi-account-manager current --json
-modal-multi-account-manager list --json
-modal-multi-account-manager doctor --strict
+mmam current --json
+mmam list --json
+mmam doctor --strict
 ```
 
 If a command fails, do not retry repeatedly in a loop. Inspect the error, verify
@@ -244,7 +244,7 @@ message text: use `--json` output, check names and exit codes, which are the sam
 
 ## Output hygiene
 
-`modal-multi-account-manager list`, `current` and `doctor` are designed not to print tokens.
+`mmam list`, `current` and `doctor` are designed not to print tokens.
 External Modal commands may still include sensitive values in errors or object
 metadata. Review output before forwarding it, redact credentials and never paste
 full config files into chat, commits, tests or issues.

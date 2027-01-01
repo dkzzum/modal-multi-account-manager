@@ -109,7 +109,7 @@ def slugify(value: str) -> str:
 
 
 def is_automatic_backup(backup_id: str) -> bool:
-    """True for a backup modal-multi-account-manager made on its own before changing the config, false for a manual one."""
+    """True for a backup mmam made on its own before changing the config, false for a manual one."""
 
     parts = backup_id.removesuffix(".mcbackup").split("-", 2)
     return len(parts) == 3 and parts[2].startswith("before-")
@@ -298,7 +298,7 @@ class Store:
         alias = validate_name(alias, label=tr("account name"))
         path = self.account_path(alias)
         if not path.exists():
-            raise StoreError(tr("account {alias!r} not found in modal-multi-account-manager", alias=alias))
+            raise StoreError(tr("account {alias!r} not found in mmam", alias=alias))
         try:
             plaintext = self.cipher.decrypt(path.read_text(encoding="utf-8"), expected_kind=ACCOUNT_KIND)
             payload = decode_json_value(json.loads(plaintext.decode("utf-8")))
@@ -321,7 +321,7 @@ class Store:
         alias = validate_name(alias, label=tr("account name"))
         index = self.load_index()
         if alias not in index["accounts"]:
-            raise StoreError(tr("account {alias!r} not found in modal-multi-account-manager", alias=alias))
+            raise StoreError(tr("account {alias!r} not found in mmam", alias=alias))
         del index["accounts"][alias]
         if index.get("current_account") == alias:
             index["current_account"] = None
@@ -331,14 +331,14 @@ class Store:
     def set_current_account(self, alias: str | None) -> None:
         index = self.load_index()
         if alias is not None and alias not in index["accounts"]:
-            raise StoreError(tr("account {alias!r} not found in modal-multi-account-manager", alias=alias))
+            raise StoreError(tr("account {alias!r} not found in mmam", alias=alias))
         index["current_account"] = alias
         self.save_index(index)
 
     def create_backup(self, config_path: Path, text: str, *, reason: str, automatic: bool = True) -> str:
         """Store an encrypted copy of the config.
 
-        Automatic backups, made before modal-multi-account-manager changes the config, are limited in number: the
+        Automatic backups, made before mmam changes the config, are limited in number: the
         oldest ones beyond the limit are deleted, because each holds the credentials of its time.
         Manual backups are never deleted automatically.
         """

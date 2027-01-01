@@ -107,5 +107,5 @@ jobs:
         run: |
           python -m venv /tmp/modal-multi-account-manager-wheel-smoke
           /tmp/modal-multi-account-manager-wheel-smoke/bin/pip install dist/*.whl
-          /tmp/modal-multi-account-manager-wheel-smoke/bin/modal-multi-account-manager --version
+          /tmp/modal-multi-account-manager-wheel-smoke/bin/mmam --version
           /tmp/modal-multi-account-manager-wheel-smoke/bin/python -m modal_multi_account_manager --version

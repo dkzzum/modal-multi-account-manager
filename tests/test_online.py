@@ -133,7 +133,7 @@ def test_credentials_of_another_workspace_under_the_same_account_are_reported(ac
     check = online(accounts)["account-online:alpha"]
     assert check["level"] == "error"
     assert "now belong to workspace stranger, but this account was team-a" in check["message"]
-    assert "modal-multi-account-manager capture alpha --profile alpha" in check["message"]
+    assert "mmam capture alpha --profile alpha" in check["message"]
     assert accounts.list_accounts()["accounts"][0]["workspace"] == "team-a", "the recorded workspace is not replaced"
 
     assert main(cli(accounts, "switch", "alpha", "--verify")) == 1
@@ -261,7 +261,7 @@ def test_token_expiry_is_remembered_and_reported_offline_too(accounts, modal, da
         else:
             assert checks["token-expiry:alpha"]["level"] == "warn"
             assert expected in checks["token-expiry:alpha"]["message"]
-            assert "modal-multi-account-manager login alpha" in checks["token-expiry:alpha"]["message"]
+            assert "mmam login alpha" in checks["token-expiry:alpha"]["message"]
         assert "token-expiry:beta" not in checks
     recorded = accounts.list_accounts()["accounts"][0]["token_expires_at"]
     assert abs(datetime.fromisoformat(recorded) - expires) < timedelta(seconds=2)

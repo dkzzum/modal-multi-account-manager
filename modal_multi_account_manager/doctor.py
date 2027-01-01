@@ -25,7 +25,7 @@ EXPIRY_WARNING_DAYS = 7
 
 
 def installed_version(executable: str) -> str | None:
-    """Version reported by a modal-multi-account-manager executable, or None when it cannot be asked."""
+    """Version reported by a mmam executable, or None when it cannot be asked."""
 
     try:
         completed = subprocess.run([executable, "--version"], capture_output=True, text=True, timeout=10, check=False)
@@ -53,7 +53,7 @@ def run_doctor(manager: ModalMultiAccountManager, *, fix_permissions: bool = Fal
                 f"account-online:{alias}",
                 tr(
                     "the credentials now belong to workspace {current}, but this account was {recorded}; if that "
-                    "is intended, accept it with `modal-multi-account-manager capture {alias} --profile {profile}`",
+                    "is intended, accept it with `mmam capture {alias} --profile {profile}`",
                     current=result["workspace"],
                     recorded=result["recorded_workspace"],
                     alias=alias,
@@ -78,10 +78,10 @@ def run_doctor(manager: ModalMultiAccountManager, *, fix_permissions: bool = Fal
             return
         days = (expires - datetime.now(UTC)).total_seconds() / 86400
         if days < 0:
-            message = tr("the token expired on {date}; get a new one with `modal-multi-account-manager login {alias}`", date=expires.date(), alias=alias)
+            message = tr("the token expired on {date}; get a new one with `mmam login {alias}`", date=expires.date(), alias=alias)
         elif days < EXPIRY_WARNING_DAYS:
             message = tr(
-                "the token expires on {date}, in {days:.0f} days; get a new one with `modal-multi-account-manager login {alias}`",
+                "the token expires on {date}, in {days:.0f} days; get a new one with `mmam login {alias}`",
                 date=expires.date(),
                 days=days,
                 alias=alias,
@@ -90,13 +90,13 @@ def run_doctor(manager: ModalMultiAccountManager, *, fix_permissions: bool = Fal
             return
         add("warn", f"token-expiry:{alias}", message)
 
-    installed = shutil.which("modal-multi-account-manager")
+    installed = shutil.which("mmam")
     if installed is None:
         add(
             "ok",
             "command",
             tr(
-                "modal-multi-account-manager {version} is not on PATH: scripts and agents that call it by name will not find it; "
+                "mmam {version} is not on PATH: scripts and agents that call it by name will not find it; "
                 "install it with `uv tool install git+https://github.com/dkzzum/modal-multi-account-manager`",
                 version=__version__,
             ),
@@ -104,13 +104,13 @@ def run_doctor(manager: ModalMultiAccountManager, *, fix_permissions: bool = Fal
     else:
         other = installed_version(installed)
         if other in (None, __version__):
-            add("ok", "command", tr("modal-multi-account-manager {version} is on PATH: {path}", version=__version__, path=installed))
+            add("ok", "command", tr("mmam {version} is on PATH: {path}", version=__version__, path=installed))
         else:
             add(
                 "warn",
                 "command",
                 tr(
-                    "the modal-multi-account-manager on PATH ({path}) is version {other}, but this one is {version}; scripts and "
+                    "the mmam on PATH ({path}) is version {other}, but this one is {version}; scripts and "
                     "agents will run the other one",
                     path=installed,
                     other=other,
@@ -243,7 +243,7 @@ def run_doctor(manager: ModalMultiAccountManager, *, fix_permissions: bool = Fal
                 tr(
                     "encrypted backups: {automatic} automatic (the newest {limit} are kept), {manual} manual (never "
                     "deleted automatically); each holds the credentials of its time, remove extra ones with "
-                    "`modal-multi-account-manager backups --prune --keep N`",
+                    "`mmam backups --prune --keep N`",
                     automatic=automatic,
                     limit=tr("all") if limit is None else limit,
                     manual=len(backups) - automatic,

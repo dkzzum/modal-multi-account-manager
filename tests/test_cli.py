@@ -66,7 +66,7 @@ def test_cli_version(capsys):
     except SystemExit as exc:
         assert exc.code == 0
     output = capsys.readouterr().out
-    assert output.startswith("modal-multi-account-manager ")
+    assert output.startswith("mmam ")
 
 
 def test_cli_transfer_requires_confirmation(tmp_path: Path):

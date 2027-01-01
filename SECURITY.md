@@ -1,6 +1,6 @@
 # Security policy
 
-`modal-multi-account-manager` handles authentication tokens. Please do not open public issues
+`mmam` handles authentication tokens. Please do not open public issues
 that contain token values, encrypted account payloads, encryption keys, or full
 `~/.modal.toml` files.
 
