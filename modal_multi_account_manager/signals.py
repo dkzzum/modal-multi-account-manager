@@ -11,7 +11,7 @@ from typing import Any
 
 FORWARDED_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 # Lives in the same process group as `exec` and its command and reports every signal it gets, which
-# tells a signal sent to the whole group (the command already has it) from one sent to modal-cockpit alone.
+# tells a signal sent to the whole group (the command already has it) from one sent to modal-multi-account-manager alone.
 SIGNAL_CANARY = """import os, signal
 def report(signum, frame):
     os.write(1, bytes([signum]))
@@ -28,7 +28,7 @@ def run_forwarding_signals(command: Sequence[str], env: dict[str, str]) -> int:
 
     Ctrl-C and other signals aimed at the whole process group reach the command directly, and a
     second copy would turn Modal's graceful shutdown into a forced one that leaves the app running.
-    A signal sent to modal-cockpit alone (a supervisor, ``kill PID``) never reaches the command, so
+    A signal sent to modal-multi-account-manager alone (a supervisor, ``kill PID``) never reaches the command, so
     it has to be forwarded. A canary process in the same group tells the two cases apart.
     """
 

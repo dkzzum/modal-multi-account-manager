@@ -12,8 +12,8 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .core import ModalCockpit
-from .errors import CockpitError, ExternalCommandError
+from .core import ModalMultiAccountManager
+from .errors import AccountManagerError, ExternalCommandError
 from .i18n import LANGUAGE_ENV, LANGUAGES, resolve_language, set_language, tr
 from .isolation import CREDENTIAL_ENV_VARS, ISOLATION_ENV_VARS
 from .modal_sdk import worker_count
@@ -22,10 +22,10 @@ from .transfer import format_size
 from .volume_paths import PathSelection
 
 
-def build_cockpit(args: argparse.Namespace) -> ModalCockpit:
+def build_manager(args: argparse.Namespace) -> ModalMultiAccountManager:
     store_home = coerce_path(getattr(args, "home", None), default_store_home())
     config_path = coerce_path(getattr(args, "config_path", None), default_modal_config_path())
-    return ModalCockpit(store_home=store_home, config_path=config_path)
+    return ModalMultiAccountManager(store_home=store_home, config_path=config_path)
 
 
 def print_json(value: Any) -> None:
@@ -40,32 +40,32 @@ def read_secret(value: str | None, prompt: str) -> str:
     try:
         return getpass.getpass(prompt)
     except (EOFError, OSError) as exc:
-        raise CockpitError(tr("failed to read the secret interactively; use '-' for stdin: {exc}", exc=exc)) from exc
+        raise AccountManagerError(tr("failed to read the secret interactively; use '-' for stdin: {exc}", exc=exc)) from exc
 
 
 def confirm_or_fail(action: str, yes: bool, subject: str) -> None:
     if yes:
         return
     if not sys.stdin.isatty():
-        raise CockpitError(tr("{action} requires confirmation; repeat with --yes", action=action))
+        raise AccountManagerError(tr("{action} requires confirmation; repeat with --yes", action=action))
     prompt = tr("{action}: {subject}. Type 'yes' to confirm: ", action=action, subject=subject)
     print(prompt, end="", file=sys.stderr, flush=True)
     answer = sys.stdin.readline()
     if answer.rstrip("\r\n") != "yes":
-        raise CockpitError(tr("operation cancelled"))
+        raise AccountManagerError(tr("operation cancelled"))
 
 
 def cmd_init(args: argparse.Namespace) -> int:
-    cockpit = build_cockpit(args)
-    cockpit.store.ensure_layout()
-    print(tr("store: {path}", path=cockpit.store.root))
-    print(tr("modal config: {path}", path=cockpit.config_path))
+    manager = build_manager(args)
+    manager.store.ensure_layout()
+    print(tr("store: {path}", path=manager.store.root))
+    print(tr("modal config: {path}", path=manager.config_path))
     return 0
 
 
 def cmd_capture(args: argparse.Namespace) -> int:
-    cockpit = build_cockpit(args)
-    meta = cockpit.capture(args.alias, profile=args.profile, force=args.force)
+    manager = build_manager(args)
+    meta = manager.capture(args.alias, profile=args.profile, force=args.force)
     print(
         tr(
             "captured: {alias} (profile: {profile}, auth: {auth})",
@@ -78,10 +78,10 @@ def cmd_capture(args: argparse.Namespace) -> int:
 
 
 def cmd_add(args: argparse.Namespace) -> int:
-    cockpit = build_cockpit(args)
+    manager = build_manager(args)
     token_id = read_secret(args.token_id, "Token ID: ")
     token_secret = read_secret(args.token_secret, "Token secret: ")
-    meta = cockpit.add_token_account(
+    meta = manager.add_token_account(
         args.alias,
         profile=args.profile,
         token_id=token_id,
@@ -96,8 +96,8 @@ def cmd_add(args: argparse.Namespace) -> int:
 
 
 def cmd_login(args: argparse.Namespace) -> int:
-    cockpit = build_cockpit(args)
-    meta = cockpit.login_with_modal_cli(
+    manager = build_manager(args)
+    meta = manager.login_with_modal_cli(
         args.alias,
         profile=args.profile,
         activate=args.activate,
@@ -110,8 +110,8 @@ def cmd_login(args: argparse.Namespace) -> int:
 
 
 def cmd_switch(args: argparse.Namespace) -> int:
-    cockpit = build_cockpit(args)
-    result = cockpit.switch(args.alias, force_snapshot=args.force_snapshot, verify=args.verify)
+    manager = build_manager(args)
+    result = manager.switch(args.alias, force_snapshot=args.force_snapshot, verify=args.verify)
     if result.changed:
         print(tr("active profile: {profile} (account: {alias})", profile=result.modal_profile, alias=result.alias))
     else:
@@ -134,15 +134,15 @@ def cmd_switch(args: argparse.Namespace) -> int:
 
 
 def cmd_sync(args: argparse.Namespace) -> int:
-    cockpit = build_cockpit(args)
-    synced = cockpit.sync()
+    manager = build_manager(args)
+    synced = manager.sync()
     print(tr("synced accounts: {accounts}", accounts=", ".join(synced) if synced else tr("(none)")))
     return 0
 
 
 def cmd_list(args: argparse.Namespace) -> int:
-    cockpit = build_cockpit(args)
-    data = cockpit.list_accounts()
+    manager = build_manager(args)
+    data = manager.list_accounts()
     if args.json:
         print_json(data)
         return 0
@@ -169,13 +169,13 @@ def cmd_list(args: argparse.Namespace) -> int:
 
 
 def cmd_current(args: argparse.Namespace) -> int:
-    cockpit = build_cockpit(args)
+    manager = build_manager(args)
     try:
-        data = cockpit.current_status()
-    except CockpitError as exc:
+        data = manager.current_status()
+    except AccountManagerError as exc:
         if not args.json:
             raise
-        print_json({"config_path": str(cockpit.config_path), "error": str(exc)})
+        print_json({"config_path": str(manager.config_path), "error": str(exc)})
         return 2
     if args.json:
         print_json(data)
@@ -207,7 +207,7 @@ def cmd_current(args: argparse.Namespace) -> int:
 
 
 def cmd_exec(args: argparse.Namespace) -> int:
-    cockpit = build_cockpit(args)
+    manager = build_manager(args)
     command = list(args.command)
     keep_env = args.keep_env
     if command and command[0] == "--keep-env":
@@ -216,8 +216,8 @@ def cmd_exec(args: argparse.Namespace) -> int:
     if command and command[0] == "--":
         command = command[1:]
     if not command:
-        raise CockpitError(tr("usage: modal-cockpit exec ACCOUNT -- COMMAND [ARGS...]"))
-    return cockpit.exec(args.alias, command, keep_credential_env=keep_env)
+        raise AccountManagerError(tr("usage: modal-multi-account-manager exec ACCOUNT -- COMMAND [ARGS...]"))
+    return manager.exec(args.alias, command, keep_credential_env=keep_env)
 
 
 def shell_quote(value: str) -> str:
@@ -225,9 +225,9 @@ def shell_quote(value: str) -> str:
 
 
 def cmd_env(args: argparse.Namespace) -> int:
-    cockpit = build_cockpit(args)
-    cockpit.ensure_profile_present(args.alias)
-    env = cockpit.build_exec_environment(args.alias, keep_credential_env=args.keep_env)
+    manager = build_manager(args)
+    manager.ensure_profile_present(args.alias)
+    env = manager.build_exec_environment(args.alias, keep_credential_env=args.keep_env)
     print(f"export MODAL_PROFILE={shell_quote(env['MODAL_PROFILE'])}")
     print(f"export MODAL_CONFIG_PATH={shell_quote(env['MODAL_CONFIG_PATH'])}")
     for name in ISOLATION_ENV_VARS:
@@ -239,21 +239,21 @@ def cmd_env(args: argparse.Namespace) -> int:
 
 
 def cmd_transfer(args: argparse.Namespace) -> int:
-    cockpit = build_cockpit(args)
+    manager = build_manager(args)
     volumes = list(dict.fromkeys(args.volume))
     if args.all_volumes and volumes:
-        raise CockpitError(tr("pass either volume names or --all-volumes, not both"))
+        raise AccountManagerError(tr("pass either volume names or --all-volumes, not both"))
     if not args.all_volumes and not volumes:
-        raise CockpitError(tr("pass a volume or --all-volumes"))
+        raise AccountManagerError(tr("pass a volume or --all-volumes"))
     if args.destination_volume and (args.all_volumes or len(volumes) != 1):
-        raise CockpitError(tr("--dest-volume can only be used when transferring one volume"))
+        raise AccountManagerError(tr("--dest-volume can only be used when transferring one volume"))
 
     if args.source_account == args.destination_account:
-        raise CockpitError(
+        raise AccountManagerError(
             tr("source and destination accounts are the same; transfer copies between different accounts only")
         )
     if args.destination_volume:
-        cockpit.validate_destination_volume_name(args.destination_volume)
+        manager.validate_destination_volume_name(args.destination_volume)
     selection = PathSelection(args.include, args.exclude)
     workers = worker_count(args.workers, remote=args.remote)
     if not args.dry_run:
@@ -298,7 +298,7 @@ def cmd_transfer(args: argparse.Namespace) -> int:
     }
     if len(volumes) == 1:
         results = [
-            cockpit.transfer_volume(
+            manager.transfer_volume(
                 args.source_account,
                 args.destination_account,
                 volumes[0],
@@ -307,7 +307,7 @@ def cmd_transfer(args: argparse.Namespace) -> int:
             )
         ]
     else:
-        results = cockpit.transfer_volumes(
+        results = manager.transfer_volumes(
             args.source_account, args.destination_account, volumes=volumes or None, **options
         )
     total_files = sum(item["files"] for item in results)
@@ -406,7 +406,7 @@ def print_plan(item: dict[str, Any]) -> None:
     if item["needs_force"]:
         print(
             tr(
-                "  blocked:        the destination has {count} files that modal-cockpit did not copy; --force "
+                "  blocked:        the destination has {count} files that modal-multi-account-manager did not copy; --force "
                 "would overwrite {conflicts} of them and keep the rest",
                 count=item["conflicting_files"] + item["foreign_files"],
                 conflicts=item["conflicting_files"],
@@ -415,8 +415,8 @@ def print_plan(item: dict[str, Any]) -> None:
 
 
 def cmd_compare(args: argparse.Namespace) -> int:
-    cockpit = build_cockpit(args)
-    report = cockpit.compare(
+    manager = build_manager(args)
+    report = manager.compare(
         args.source_account,
         args.destination_account,
         source_environment=args.source_env,
@@ -483,7 +483,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
         options.append("--verify-full" if args.checksum else "--verify")
         print(
             tr(
-                "  copy them with: modal-cockpit transfer {source} {destination} {names}",
+                "  copy them with: modal-multi-account-manager transfer {source} {destination} {names}",
                 source=shlex.quote(source),
                 destination=shlex.quote(destination),
                 names=shlex.join([*unfinished, *options]),
@@ -524,28 +524,28 @@ def cmd_compare(args: argparse.Namespace) -> int:
 
 
 def cmd_backup(args: argparse.Namespace) -> int:
-    cockpit = build_cockpit(args)
-    backup_id = cockpit.backup_now(reason=args.reason)
+    manager = build_manager(args)
+    backup_id = manager.backup_now(reason=args.reason)
     print(tr("backup: {backup_id}", backup_id=backup_id))
     return 0
 
 
 def cmd_backups(args: argparse.Namespace) -> int:
-    cockpit = build_cockpit(args)
+    manager = build_manager(args)
     if args.prune:
         if args.keep is None:
-            raise CockpitError(tr("--prune requires --keep N: how many of the newest backups to keep"))
+            raise AccountManagerError(tr("--prune requires --keep N: how many of the newest backups to keep"))
         confirm_or_fail(tr("delete old encrypted config backups"), args.yes, tr("keep newest {keep}", keep=args.keep))
-        with cockpit.store.lock():
-            removed = cockpit.store.prune_backups(args.keep)
+        with manager.store.lock():
+            removed = manager.store.prune_backups(args.keep)
         if args.json:
             print_json({"removed": removed, "kept": args.keep})
         else:
             print(tr("removed backups: {count}", count=len(removed)))
         return 0
     if args.keep is not None:
-        raise CockpitError(tr("--keep is only used together with --prune"))
-    backups = cockpit.store.list_backups()
+        raise AccountManagerError(tr("--keep is only used together with --prune"))
+    backups = manager.store.list_backups()
     if args.json:
         print_json(backups)
         return 0
@@ -562,9 +562,9 @@ def cmd_backups(args: argparse.Namespace) -> int:
 
 
 def cmd_restore(args: argparse.Namespace) -> int:
-    cockpit = build_cockpit(args)
+    manager = build_manager(args)
     confirm_or_fail(tr("restore encrypted backup over Modal config"), args.yes, args.backup_id)
-    pre = cockpit.restore_backup(args.backup_id)
+    pre = manager.restore_backup(args.backup_id)
     print(tr("restored: {backup_id}", backup_id=args.backup_id))
     if pre:
         print(tr("pre-restore backup: {backup_id}", backup_id=pre))
@@ -572,10 +572,10 @@ def cmd_restore(args: argparse.Namespace) -> int:
 
 
 def cmd_remove(args: argparse.Namespace) -> int:
-    cockpit = build_cockpit(args)
+    manager = build_manager(args)
     action = tr("remove account snapshot and Modal profile") if args.delete_profile else tr("remove account snapshot")
     confirm_or_fail(action, args.yes, args.alias)
-    result = cockpit.remove_account(args.alias, delete_profile=args.delete_profile)
+    result = manager.remove_account(args.alias, delete_profile=args.delete_profile)
     print(tr("removed account: {alias} (profile: {profile})", alias=result["alias"], profile=result["modal_profile"]))
     if result["removed_profile"]:
         print(tr("profile removed from Modal config"))
@@ -585,8 +585,8 @@ def cmd_remove(args: argparse.Namespace) -> int:
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
-    cockpit = build_cockpit(args)
-    checks = cockpit.doctor(fix_permissions=args.fix_permissions, online=args.online)
+    manager = build_manager(args)
+    checks = manager.doctor(fix_permissions=args.fix_permissions, online=args.online)
     worst = 0
     for item in checks:
         if not args.json:
@@ -612,8 +612,8 @@ def add_file_options(parser: argparse.ArgumentParser) -> None:
 
 def make_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="modal-cockpit",
-        description=tr("Cockpit-style multi-account switcher for Modal CLI"),
+        prog="modal-multi-account-manager",
+        description=tr("Manage Modal CLI accounts, run commands per account, and copy volumes between accounts."),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument(
@@ -621,7 +621,7 @@ def make_parser() -> argparse.ArgumentParser:
         choices=LANGUAGES,
         help=tr("message language (default: en, or the {env} environment variable)", env=LANGUAGE_ENV),
     )
-    parser.add_argument("--home", help=tr("override modal-cockpit store directory (default: ~/.modal-cockpit)"))
+    parser.add_argument("--home", help=tr("override the account store directory"))
     parser.add_argument("--config-path", help=tr("override Modal config path (default: MODAL_CONFIG_PATH or ~/.modal.toml)"))
     sub = parser.add_subparsers(dest="command_name", required=True)
 
@@ -780,11 +780,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     try:
         set_language(resolve_language(_language_option(arguments)))
-    except CockpitError as exc:
-        print(tr("modal-cockpit: error: {message}", message=exc), file=sys.stderr)
+    except AccountManagerError as exc:
+        print(tr("modal-multi-account-manager: error: {message}", message=exc), file=sys.stderr)
         return 2
     if os.name != "posix":
-        print(tr("modal-cockpit: error: {message}", message=tr("currently supported only on POSIX systems")), file=sys.stderr)
+        print(tr("modal-multi-account-manager: error: {message}", message=tr("currently supported only on POSIX systems")), file=sys.stderr)
         return 2
     parser = make_parser()
     args = parser.parse_args(arguments)
@@ -809,13 +809,13 @@ def _run(args: argparse.Namespace) -> int:
     try:
         return int(args.func(args) or 0)
     except ExternalCommandError as exc:
-        print(tr("modal-cockpit: error: {message}", message=exc), file=sys.stderr)
+        print(tr("modal-multi-account-manager: error: {message}", message=exc), file=sys.stderr)
         return exc.exit_code
-    except CockpitError as exc:
-        print(tr("modal-cockpit: error: {message}", message=exc), file=sys.stderr)
+    except AccountManagerError as exc:
+        print(tr("modal-multi-account-manager: error: {message}", message=exc), file=sys.stderr)
         return 2
     except KeyboardInterrupt:
-        print(tr("modal-cockpit: interrupted"), file=sys.stderr)
+        print(tr("modal-multi-account-manager: interrupted"), file=sys.stderr)
         return 130
     except BrokenPipeError:
         devnull = os.open(os.devnull, os.O_WRONLY)

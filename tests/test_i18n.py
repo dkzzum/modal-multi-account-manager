@@ -7,11 +7,11 @@ from pathlib import Path
 
 import pytest
 
-from modal_cockpit import i18n
-from modal_cockpit.cli import main
-from modal_cockpit.errors import CockpitError, StoreError
-from modal_cockpit.i18n import tr
-from modal_cockpit.messages_ru import MESSAGES
+from modal_multi_account_manager import i18n
+from modal_multi_account_manager.cli import main
+from modal_multi_account_manager.errors import AccountManagerError, StoreError
+from modal_multi_account_manager.i18n import tr
+from modal_multi_account_manager.messages_ru import MESSAGES
 
 PACKAGE = Path(i18n.__file__).parent
 CYRILLIC = re.compile("[А-Яа-яЁё]")
@@ -79,25 +79,25 @@ def test_translations_are_really_russian():
 
 def test_english_is_the_default_and_russian_is_selectable():
     assert i18n.get_language() == "en"
-    assert tr("account {alias!r} not found in modal-cockpit", alias="x") == "account 'x' not found in modal-cockpit"
+    assert tr("account {alias!r} not found in modal-multi-account-manager", alias="x") == "account 'x' not found in modal-multi-account-manager"
     i18n.set_language("ru")
-    assert tr("account {alias!r} not found in modal-cockpit", alias="x") == "аккаунт 'x' не найден в modal-cockpit"
+    assert tr("account {alias!r} not found in modal-multi-account-manager", alias="x") == "аккаунт 'x' не найден в modal-multi-account-manager"
     assert tr("not in the catalog {value}", value=1) == "not in the catalog 1"
 
 
-def test_core_errors_follow_the_selected_language(cockpit):
-    with pytest.raises(StoreError, match="not found in modal-cockpit"):
-        cockpit.switch("ghost")
+def test_core_errors_follow_the_selected_language(manager):
+    with pytest.raises(StoreError, match="not found in modal-multi-account-manager"):
+        manager.switch("ghost")
     i18n.set_language("ru")
-    with pytest.raises(StoreError, match="не найден в modal-cockpit"):
-        cockpit.switch("ghost")
+    with pytest.raises(StoreError, match="не найден в modal-multi-account-manager"):
+        manager.switch("ghost")
 
 
 def test_unknown_language_is_rejected():
-    with pytest.raises(CockpitError, match="unsupported language"):
+    with pytest.raises(AccountManagerError, match="unsupported language"):
         i18n.set_language("de")
-    with pytest.raises(CockpitError, match="MODAL_COCKPIT_LANG"):
-        i18n.resolve_language(None, {"MODAL_COCKPIT_LANG": "de"})
+    with pytest.raises(AccountManagerError, match="MODAL_MULTI_ACCOUNT_MANAGER_LANG"):
+        i18n.resolve_language(None, {"MODAL_MULTI_ACCOUNT_MANAGER_LANG": "de"})
     assert i18n.get_language() == "en"
 
 
@@ -106,9 +106,11 @@ def test_unknown_language_is_rejected():
     [
         (None, {}, "en"),
         (None, {"MODAL_COCKPIT_LANG": "ru"}, "ru"),
-        (None, {"MODAL_COCKPIT_LANG": " RU "}, "ru"),
-        (None, {"MODAL_COCKPIT_LANG": ""}, "en"),
-        ("en", {"MODAL_COCKPIT_LANG": "ru"}, "en"),
+        (None, {"MODAL_COCKPIT_LANG": "ru", "MODAL_MULTI_ACCOUNT_MANAGER_LANG": "en"}, "en"),
+        (None, {"MODAL_MULTI_ACCOUNT_MANAGER_LANG": "ru"}, "ru"),
+        (None, {"MODAL_MULTI_ACCOUNT_MANAGER_LANG": " RU "}, "ru"),
+        (None, {"MODAL_MULTI_ACCOUNT_MANAGER_LANG": ""}, "en"),
+        ("en", {"MODAL_MULTI_ACCOUNT_MANAGER_LANG": "ru"}, "en"),
         ("ru", {}, "ru"),
     ],
 )
@@ -122,12 +124,12 @@ def run(tmp_path: Path, *args: str) -> list[str]:
 
 def test_cli_output_and_errors_in_both_languages(tmp_path: Path, capsys, monkeypatch):
     assert main(run(tmp_path, "switch", "ghost")) == 2
-    assert "modal-cockpit: error: account 'ghost' not found in modal-cockpit" in capsys.readouterr().err
+    assert "modal-multi-account-manager: error: account 'ghost' not found in modal-multi-account-manager" in capsys.readouterr().err
 
     assert main(["--lang", "ru", *run(tmp_path, "switch", "ghost")]) == 2
-    assert "modal-cockpit: ошибка: аккаунт 'ghost' не найден в modal-cockpit" in capsys.readouterr().err
+    assert "modal-multi-account-manager: ошибка: аккаунт 'ghost' не найден в modal-multi-account-manager" in capsys.readouterr().err
 
-    monkeypatch.setenv("MODAL_COCKPIT_LANG", "ru")
+    monkeypatch.setenv("MODAL_MULTI_ACCOUNT_MANAGER_LANG", "ru")
     assert main(run(tmp_path, "list")) == 0
     assert "аккаунты: (нет)" in capsys.readouterr().out
 
@@ -161,13 +163,13 @@ def test_invalid_language_values_fail_cleanly(tmp_path: Path, capsys, monkeypatc
         main(["--lang", "de", *run(tmp_path, "list")])
     assert stop.value.code == 2
 
-    monkeypatch.setenv("MODAL_COCKPIT_LANG", "de")
+    monkeypatch.setenv("MODAL_MULTI_ACCOUNT_MANAGER_LANG", "de")
     assert main(run(tmp_path, "list")) == 2
-    assert "unsupported language 'de' in MODAL_COCKPIT_LANG" in capsys.readouterr().err
+    assert "unsupported language 'de' in MODAL_MULTI_ACCOUNT_MANAGER_LANG" in capsys.readouterr().err
 
 
 def test_lang_after_the_command_belongs_to_the_command():
-    from modal_cockpit.cli import _language_option
+    from modal_multi_account_manager.cli import _language_option
 
     assert _language_option(["--lang", "ru", "list"]) == "ru"
     assert _language_option(["--home", "/store", "--lang=ru", "list"]) == "ru"

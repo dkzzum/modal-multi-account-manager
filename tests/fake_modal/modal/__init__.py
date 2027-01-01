@@ -1,7 +1,7 @@
 """A stand-in for the ``modal`` package, used by the tests instead of the real SDK.
 
 Volumes live in a JSON file named by ``FAKE_MODAL_STATE``; the account is ``MODAL_PROFILE``, exactly
-as modal-cockpit pins it. The file can also order faults (corrupted reads or writes, failing calls)
+as modal-multi-account-manager pins it. The file can also order faults (corrupted reads or writes, failing calls)
 and every call is appended to ``FAKE_MODAL_LOG``.
 
 State layout::

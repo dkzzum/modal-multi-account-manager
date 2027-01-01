@@ -12,12 +12,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeVar
 
-from .errors import CockpitError, ExternalCommandError
+from .errors import AccountManagerError, ExternalCommandError
 from .i18n import tr
 from .modal_cli import ModalCli
 from .sdk_process import SdkProcess
+from .settings import environment_option
 
-PYTHON_ENV = "MODAL_COCKPIT_MODAL_PYTHON"
+PYTHON_ENV = "MODAL_MULTI_ACCOUNT_MANAGER_MODAL_PYTHON"
 PROTOCOL = 1
 SCRIPTS = Path(__file__).parent / "sdk"
 T = TypeVar("T")
@@ -27,7 +28,7 @@ def worker_count(workers: int | None, *, remote: bool = False) -> int:
     if workers is None:
         return 16 if remote else 8
     if type(workers) is not int or not 1 <= workers <= 32:
-        raise CockpitError(tr("--workers must be between 1 and 32"))
+        raise AccountManagerError(tr("--workers must be between 1 and 32"))
     return workers
 
 
@@ -78,7 +79,7 @@ def interpreter_of(executable: str) -> str | None:
 
 
 class ModalSdk:
-    """Runs the scripts in ``modal_cockpit/sdk`` under the Python interpreter of the installed Modal CLI.
+    """Runs the scripts in ``modal_multi_account_manager/sdk`` under the Python interpreter of the installed Modal CLI.
 
     A session reuses a separate interpreter and SDK client per account for volume operations.
     Remote apps and calls outside a session always get a fresh, one-shot process.
@@ -91,7 +92,8 @@ class ModalSdk:
 
     def python(self) -> str:
         if self._python is None:
-            override = os.environ.get(PYTHON_ENV, "").strip()
+            _, override = environment_option(PYTHON_ENV)
+            override = override.strip()
             if override:
                 self._python = override
             else:

@@ -72,13 +72,13 @@ def exclusive_lock(lock_path: Path, *, timeout_seconds: float = 10.0) -> Iterato
     """Cross-process best-effort exclusive lock.
 
     Modal itself does not participate in this lock, but all mutating
-    modal-cockpit operations do. The timeout prevents a permanently stuck CLI
-    when another cockpit process dies while performing a long external action.
+    modal-multi-account-manager operations do. The timeout prevents a permanently stuck CLI
+    when another manager process dies while performing a long external action.
     """
 
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     if fcntl is None:
-        raise StoreError(tr("fcntl is unavailable: modal-cockpit supports POSIX systems only"))
+        raise StoreError(tr("fcntl is unavailable: modal-multi-account-manager supports POSIX systems only"))
     try:
         fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
         os.fchmod(fd, 0o600)
@@ -97,7 +97,7 @@ def exclusive_lock(lock_path: Path, *, timeout_seconds: float = 10.0) -> Iterato
                 if time.monotonic() >= deadline:
                     raise StoreError(
                         tr(
-                            "another modal-cockpit process has held lock {lock_path} for more than "
+                            "another modal-multi-account-manager process has held lock {lock_path} for more than "
                             "{timeout_seconds:.0f} seconds",
                             lock_path=lock_path,
                             timeout_seconds=timeout_seconds,

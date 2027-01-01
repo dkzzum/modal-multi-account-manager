@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from modal_cockpit.cli import confirm_or_fail, main
-from modal_cockpit.core import ModalCockpit
+from modal_multi_account_manager.cli import confirm_or_fail, main
+from modal_multi_account_manager.core import ModalMultiAccountManager
 
 from .conftest import read_toml
 
@@ -66,7 +66,7 @@ def test_cli_version(capsys):
     except SystemExit as exc:
         assert exc.code == 0
     output = capsys.readouterr().out
-    assert output.startswith("modal-cockpit ")
+    assert output.startswith("modal-multi-account-manager ")
 
 
 def test_cli_transfer_requires_confirmation(tmp_path: Path):
@@ -95,7 +95,7 @@ def test_exec_keep_env_after_alias_is_parsed(monkeypatch, tmp_path: Path):
         captured.update(alias=alias, command=command, keep_credential_env=keep_credential_env)
         return 0
 
-    monkeypatch.setattr(ModalCockpit, "exec", fake_exec)
+    monkeypatch.setattr(ModalMultiAccountManager, "exec", fake_exec)
     rc = main(base_args(tmp_path) + ["exec", "alpha", "--keep-env", "--", "modal", "app", "list"])
 
     assert rc == 0
@@ -106,7 +106,7 @@ def test_exec_keep_env_after_alias_is_parsed(monkeypatch, tmp_path: Path):
 def test_doctor_json_is_machine_readable(tmp_path, capsys):
     import json as json_module
 
-    from modal_cockpit.cli import main
+    from modal_multi_account_manager.cli import main
 
     rc = main(["--home", str(tmp_path / "store"), "--config-path", str(tmp_path / ".modal.toml"), "doctor", "--json"])
     payload = json_module.loads(capsys.readouterr().out)
@@ -128,7 +128,7 @@ def _cli(tmp_path, *args):
     import sys as sys_module
 
     return [
-        sys_module.executable, "-m", "modal_cockpit",
+        sys_module.executable, "-m", "modal_multi_account_manager",
         "--home", str(tmp_path / "store"), "--config-path", str(tmp_path / ".modal.toml"), *args,
     ]
 
@@ -192,7 +192,7 @@ def test_exec_ctrl_c_lets_child_shut_down_gracefully(tmp_path):
     assert process.wait(timeout=20) == 42
 
 
-def test_exec_forwards_sigterm_sent_only_to_cockpit(tmp_path):
+def test_exec_forwards_sigterm_sent_only_to_manager(tmp_path):
     import signal as signal_module
 
     _seed_cli_account(tmp_path)
@@ -298,7 +298,7 @@ def test_signal_while_popen_has_not_returned_yet(tmp_path, target):
     args = _counting_command(tmp_path, counter)[3:]
     launcher = """
 import os, signal, subprocess, sys
-from modal_cockpit.cli import main
+from modal_multi_account_manager.cli import main
 spawn = subprocess.Popen
 def start(command, **kwargs):
     if command[-1] != sys.argv[-1]:
@@ -346,7 +346,7 @@ def test_exec_delivers_terminal_ctrl_c_exactly_once(tmp_path):
 
 
 def test_backups_prune_keeps_newest_and_requires_confirmation(tmp_path, capsys):
-    from modal_cockpit.cli import main
+    from modal_multi_account_manager.cli import main
 
     base = ["--home", str(tmp_path / "store"), "--config-path", str(tmp_path / ".modal.toml")]
     (tmp_path / ".modal.toml").write_text('[alpha]\ntoken_id = "ak-a"\ntoken_secret = "as-a"\nactive = true\n', encoding="utf-8")

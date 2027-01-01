@@ -4,7 +4,7 @@ from collections.abc import Callable, Sequence
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
-from .errors import CockpitError
+from .errors import AccountManagerError
 from .i18n import tr
 from .modal_cli import ModalCli
 from .modal_sdk import Inventory, ModalSdk, worker_count
@@ -13,7 +13,7 @@ from .transfer import format_size
 from .volume_paths import PathSelection, validate_inventory
 
 if TYPE_CHECKING:
-    from .core import ModalCockpit
+    from .core import ModalMultiAccountManager
 
 
 def _names(rows: list[dict[str, Any]], key: str, keep: Callable[[dict[str, Any]], bool] = lambda row: True) -> list[str]:
@@ -63,7 +63,7 @@ def _checksums(
                 original = pending.result()
         for path, a, b in zip(group, original, copy, strict=True):
             if a[0] != source.files[path].size or b[0] != destination.files[path].size:
-                raise CockpitError(tr("file size changed during comparison of volume {volume!r}; retry with writers stopped", volume=left[1]))
+                raise AccountManagerError(tr("file size changed during comparison of volume {volume!r}; retry with writers stopped", volume=left[1]))
             if a != b:
                 mismatches += 1
                 if len(examples) < 5:
@@ -72,7 +72,7 @@ def _checksums(
 
 
 def compare_accounts(
-    cockpit: ModalCockpit,
+    manager: ModalMultiAccountManager,
     source_alias: str,
     destination_alias: str,
     *,
@@ -95,14 +95,14 @@ def compare_accounts(
     source_alias = validate_name(source_alias, label=tr("source account"))
     destination_alias = validate_name(destination_alias, label=tr("destination account"))
     if source_alias == destination_alias:
-        raise CockpitError(tr("compare needs two different accounts"))
+        raise AccountManagerError(tr("compare needs two different accounts"))
     workers = worker_count(workers)
     selection = PathSelection(include, exclude)
     requested = {validate_name(name, label=tr("source volume")) for name in volumes or ()}
     volumes_only = volumes_only or bool(requested) or bool(selection)
     if destination_volume is not None:
         if len(requested) != 1:
-            raise CockpitError(tr("--dest-volume requires exactly one source volume"))
+            raise AccountManagerError(tr("--dest-volume requires exactly one source volume"))
         destination_volume = validate_name(destination_volume, label=tr("destination volume"))
     sides = ((source_alias, source_environment), (destination_alias, destination_environment))
 
@@ -110,12 +110,12 @@ def compare_accounts(
         found = []
         for alias, environment in sides:
             scoped = command if command[0] == "environment" else [*command, *ModalCli.environment_args(environment)]
-            found.append(_names(cockpit.modal.json_rows(alias, scoped), key, keep))
+            found.append(_names(manager.modal.json_rows(alias, scoped), key, keep))
         return _sides(*found)
 
-    available, targets = (set(cockpit.sdk.list_volume_names(alias, environment=env)) for alias, env in sides)
+    available, targets = (set(manager.sdk.list_volume_names(alias, environment=env)) for alias, env in sides)
     if requested - available:
-        raise CockpitError(tr("volume {volume!r} not found in account {source_alias!r}",
+        raise AccountManagerError(tr("volume {volume!r} not found in account {source_alias!r}",
                               volume=min(requested - available), source_alias=source_alias))
     result: dict[str, Any] = {
         "same": [], "missing": [], "different": [], "extra": [] if requested else sorted(targets - available),
@@ -123,13 +123,13 @@ def compare_accounts(
     }
     for name in sorted(requested or available):
         target = destination_volume or name
-        source = selection.source(name, cockpit.sdk.inventory(source_alias, name, environment=source_environment))
+        source = selection.source(name, manager.sdk.inventory(source_alias, name, environment=source_environment))
         result["source"][name] = {"files": len(source.files), "bytes": source.bytes}
         result["fs_versions"][name] = {"source": source.fs_version, "destination": None}
         if target not in targets:
             result["missing"].append(name)
             continue
-        destination = cockpit.sdk.inventory(destination_alias, target, environment=destination_environment)
+        destination = manager.sdk.inventory(destination_alias, target, environment=destination_environment)
         validate_inventory(target, destination)
         result["fs_versions"][name]["destination"] = destination.fs_version
         mismatch = None not in (source.fs_version, destination.fs_version) and source.fs_version != destination.fs_version
@@ -142,8 +142,8 @@ def compare_accounts(
         differences = {"missing_files": missing, "different_files": different}
         if checksum:
             checked = _checksums(
-                cockpit.sdk, source, destination, (source_alias, name, source_environment),
-                (destination_alias, target, destination_environment), workers, cockpit.volumes.report,
+                manager.sdk, source, destination, (source_alias, name, source_environment),
+                (destination_alias, target, destination_environment), workers, manager.volumes.report,
             )
             result["checksums"][name] = checked
             differences["checksum_mismatches"] = checked["mismatches"]

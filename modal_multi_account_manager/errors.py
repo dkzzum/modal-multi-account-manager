@@ -1,20 +1,20 @@
-class CockpitError(Exception):
-    """Base class for expected modal-cockpit failures."""
+class AccountManagerError(Exception):
+    """Base class for expected modal-multi-account-manager failures."""
 
 
-class ConfigError(CockpitError):
+class ConfigError(AccountManagerError):
     """Modal configuration is missing, invalid, or unsafe to mutate."""
 
 
-class StoreError(CockpitError):
+class StoreError(AccountManagerError):
     """Account store operation failed."""
 
 
-class CryptoError(CockpitError):
+class CryptoError(AccountManagerError):
     """Encrypted payload or encryption key is invalid."""
 
 
-class ExternalCommandError(CockpitError):
+class ExternalCommandError(AccountManagerError):
     """A child process failed."""
 
     def __init__(self, message: str, *, exit_code: int = 2):

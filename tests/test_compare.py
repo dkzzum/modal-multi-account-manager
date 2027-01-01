@@ -11,8 +11,8 @@ from pathlib import Path
 
 import pytest
 
-from modal_cockpit.cli import main
-from modal_cockpit.errors import CockpitError, ExternalCommandError
+from modal_multi_account_manager.cli import main
+from modal_multi_account_manager.errors import AccountManagerError, ExternalCommandError
 
 from .conftest import read_toml
 
@@ -31,15 +31,15 @@ else:
 
 
 @pytest.fixture
-def accounts(cockpit, fake_modal, tmp_path: Path, monkeypatch):
-    cockpit.add_token_account("old", profile=None, token_id="ak-alpha", token_secret="as-alpha", activate=True)
-    cockpit.add_token_account("new", profile=None, token_id="ak-beta", token_secret="as-beta")
+def accounts(manager, fake_modal, tmp_path: Path, monkeypatch):
+    manager.add_token_account("old", profile=None, token_id="ak-alpha", token_secret="as-alpha", activate=True)
+    manager.add_token_account("new", profile=None, token_id="ak-beta", token_secret="as-beta")
     bin_dir = tmp_path / "cli-bin"
     bin_dir.mkdir()
     (bin_dir / "modal").write_text(FAKE_CLI.format(python=sys.executable), encoding="utf-8")
     (bin_dir / "modal").chmod(0o755)
     monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
-    return cockpit
+    return manager
 
 
 def state(old_cli: dict, new_cli: dict, old_volumes: dict, new_volumes: dict) -> dict:
@@ -49,8 +49,8 @@ def state(old_cli: dict, new_cli: dict, old_volumes: dict, new_volumes: dict) ->
     }
 
 
-def run(cockpit, *args: str) -> list[str]:
-    return ["--home", str(cockpit.store.root), "--config-path", str(cockpit.config_path), "compare", "old", "new", *args]
+def run(manager, *args: str) -> list[str]:
+    return ["--home", str(manager.store.root), "--config-path", str(manager.config_path), "compare", "old", "new", *args]
 
 
 def test_reports_everything_the_destination_lacks(accounts, fake_modal, capsys):
@@ -93,7 +93,7 @@ def test_reports_everything_the_destination_lacks(accounts, fake_modal, capsys):
     text = capsys.readouterr().out
     assert "missing in new: absent (1 files, 1 B)" in text
     assert "incomplete in new: partial (3 files, 6 B); 1 files missing, 1 files of another size" in text
-    assert "copy them with: modal-cockpit transfer old new absent partial" in text
+    assert "copy them with: modal-multi-account-manager transfer old new absent partial" in text
     assert "missing in new: api-key" in text and "Modal does not reveal secret values" in text
     assert "missing in new: web" in text and "missing in new: staging" in text
     assert "new does not have everything old has yet" in text
@@ -216,7 +216,7 @@ def test_volumes_only_comparison_is_not_a_claim_about_the_entire_account(account
 def test_checksum_fails_closed_on_bad_reads_even_if_both_sides_return_the_same_bad_size(accounts, fake_modal):
     data = {"data": {"file": "good"}}
     fake_modal.write({**state({}, {}, data, data), "corrupt_downloads": {"old:data": True, "new:data": True}})
-    with pytest.raises(CockpitError, match="size changed"):
+    with pytest.raises(AccountManagerError, match="size changed"):
         accounts.compare("old", "new", checksum=True)
     fake_modal.change(corrupt_downloads={}, fail_reads={"new:data": ["file"]})
     with pytest.raises(ExternalCommandError, match="injected read failure"):
@@ -286,7 +286,7 @@ def test_previews_do_not_restore_or_sync_live_profiles(accounts, fake_modal):
 
 def test_same_account_and_unreadable_listings_are_errors(accounts, fake_modal):
     fake_modal.write(state({"secret": "not json"}, {}, {}, {}))
-    with pytest.raises(CockpitError, match="two different accounts"):
+    with pytest.raises(AccountManagerError, match="two different accounts"):
         accounts.compare("old", "old")
     with pytest.raises(ExternalCommandError, match="modal secret list returned invalid JSON"):
         accounts.compare("old", "new")

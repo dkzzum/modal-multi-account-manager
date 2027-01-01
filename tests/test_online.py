@@ -10,9 +10,9 @@ from pathlib import Path
 
 import pytest
 
-from modal_cockpit.cli import main
-from modal_cockpit.errors import ExternalCommandError
-from modal_cockpit.modal_cli import ModalCli, TokenInfo, parse_token_info
+from modal_multi_account_manager.cli import main
+from modal_multi_account_manager.errors import ExternalCommandError
+from modal_multi_account_manager.modal_cli import ModalCli, TokenInfo, parse_token_info
 
 FAKE_CLI = """#!{python}
 import json, os, sys
@@ -48,7 +48,7 @@ class Modal:
         self.state = tmp_path / "token-owners.json"
         self.log = tmp_path / "cli-log.txt"
         self.log.write_text("", encoding="utf-8")
-        # A globally installed cockpit of a different version would trip doctor --strict.
+        # A globally installed manager of a different version would trip doctor --strict.
         monkeypatch.setenv("PATH", str(bin_dir))
         monkeypatch.setenv("FAKE_CLI_STATE", str(self.state))
         monkeypatch.setenv("FAKE_CLI_LOG", str(self.log))
@@ -67,22 +67,22 @@ def modal(tmp_path: Path, monkeypatch) -> Modal:
 
 
 @pytest.fixture
-def accounts(cockpit, modal):
-    cockpit.add_token_account("alpha", profile=None, token_id="ak-alpha", token_secret="as-alpha", activate=True)
-    cockpit.add_token_account("beta", profile=None, token_id="ak-beta", token_secret="as-beta")
-    return cockpit
+def accounts(manager, modal):
+    manager.add_token_account("alpha", profile=None, token_id="ak-alpha", token_secret="as-alpha", activate=True)
+    manager.add_token_account("beta", profile=None, token_id="ak-beta", token_secret="as-beta")
+    return manager
 
 
-def online(cockpit) -> dict[str, dict]:
-    return {check["name"]: check for check in cockpit.doctor(online=True)}
+def online(manager) -> dict[str, dict]:
+    return {check["name"]: check for check in manager.doctor(online=True)}
 
 
 def local_time(moment: datetime) -> str:
     return moment.astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def cli(cockpit, *args: str) -> list[str]:
-    return ["--home", str(cockpit.store.root), "--config-path", str(cockpit.config_path), *args]
+def cli(manager, *args: str) -> list[str]:
+    return ["--home", str(manager.store.root), "--config-path", str(manager.config_path), *args]
 
 
 def test_output_of_modal_token_info_is_read():
@@ -133,7 +133,7 @@ def test_credentials_of_another_workspace_under_the_same_account_are_reported(ac
     check = online(accounts)["account-online:alpha"]
     assert check["level"] == "error"
     assert "now belong to workspace stranger, but this account was team-a" in check["message"]
-    assert "modal-cockpit capture alpha --profile alpha" in check["message"]
+    assert "modal-multi-account-manager capture alpha --profile alpha" in check["message"]
     assert accounts.list_accounts()["accounts"][0]["workspace"] == "team-a", "the recorded workspace is not replaced"
 
     assert main(cli(accounts, "switch", "alpha", "--verify")) == 1
@@ -261,7 +261,7 @@ def test_token_expiry_is_remembered_and_reported_offline_too(accounts, modal, da
         else:
             assert checks["token-expiry:alpha"]["level"] == "warn"
             assert expected in checks["token-expiry:alpha"]["message"]
-            assert "modal-cockpit login alpha" in checks["token-expiry:alpha"]["message"]
+            assert "modal-multi-account-manager login alpha" in checks["token-expiry:alpha"]["message"]
         assert "token-expiry:beta" not in checks
     recorded = accounts.list_accounts()["accounts"][0]["token_expires_at"]
     assert abs(datetime.fromisoformat(recorded) - expires) < timedelta(seconds=2)

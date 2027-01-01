@@ -18,14 +18,14 @@ from typing import Any
 
 from .atomic import ensure_private_dir, exclusive_lock, write_text_atomic
 from .crypto import utc_now
-from .errors import CockpitError, CryptoError
+from .errors import AccountManagerError, CryptoError
 from .i18n import tr
 from .modal_sdk import Inventory, ModalSdk, worker_count
 from .store import Store, canonical_json_bytes, validate_name
 from .volume_paths import PathSelection, validate_inventory
 
 STATE_KIND = "modal-transfer-state"
-REMOTE_APP_NAME = "modal-cockpit-transfer"
+REMOTE_APP_NAME = "modal-multi-account-manager-transfer"
 
 
 def format_size(value: int) -> str:
@@ -85,9 +85,9 @@ class TransferPlan:
     skipped_files: int = 0
     skipped_bytes: int = 0
     conflicts: list[str] = field(default_factory=list)
-    """Source paths the destination already has, in files modal-cockpit did not copy."""
+    """Source paths the destination already has, in files modal-multi-account-manager did not copy."""
     foreign: list[str] = field(default_factory=list)
-    """Destination-only files modal-cockpit did not copy."""
+    """Destination-only files modal-multi-account-manager did not copy."""
     staging_bytes: int = 0
     local_batches: list[LocalBatch] = field(default_factory=list)
 
@@ -133,7 +133,7 @@ class TransferPlan:
 
 
 class TransferState:
-    """What modal-cockpit has copied into one destination volume, kept encrypted in the store.
+    """What modal-multi-account-manager has copied into one destination volume, kept encrypted in the store.
 
     Keep in-flight writes separate: even a fully staged batch is not proof of a successful upload.
     After a crash the destination may still hold the previous confirmed revision.
@@ -153,7 +153,7 @@ class TransferState:
         try:
             payload = json.loads(self.store.cipher.decrypt(self.path.read_text(encoding="utf-8"), expected_kind=STATE_KIND))
         except (CryptoError, OSError, ValueError) as exc:
-            raise CockpitError(
+            raise AccountManagerError(
                 tr(
                     "transfer state {path} cannot be read: {exc}; remove the file or pass --no-resume to start over",
                     path=self.path,
@@ -167,7 +167,7 @@ class TransferState:
             or not isinstance(payload.get("attempts", {}), dict)
             or payload.get("transfer") != self.identity
         ):
-            raise CockpitError(
+            raise AccountManagerError(
                 tr(
                     "transfer state {path} has an unexpected format; remove the file or pass --no-resume to start over",
                     path=self.path,
@@ -286,7 +286,7 @@ class VolumeTransfer:
     def validate_destination_volume_name(volume: str) -> str:
         volume = validate_name(volume, label=tr("destination Modal volume name"))
         if len(volume) > 64 or re.fullmatch(r"[A-Za-z0-9_.-]+", volume) is None or re.fullmatch(r"ap-[A-Za-z0-9]{22}", volume):
-            raise CockpitError(
+            raise AccountManagerError(
                 tr(
                     "invalid destination Modal volume name {volume!r}: use up to 64 Latin letters, digits and "
                     "'-_.'; App ID style names are not allowed",
@@ -319,9 +319,9 @@ class VolumeTransfer:
         try:
             parent.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
-            raise CockpitError(tr("failed to prepare staging directory {parent}: {exc}", parent=parent, exc=exc)) from exc
+            raise AccountManagerError(tr("failed to prepare staging directory {parent}: {exc}", parent=parent, exc=exc)) from exc
         if not parent.is_dir():
-            raise CockpitError(tr("staging parent is not a directory: {parent}", parent=parent))
+            raise AccountManagerError(tr("staging parent is not a directory: {parent}", parent=parent))
         return parent
 
     def plan_volume(
@@ -353,9 +353,9 @@ class VolumeTransfer:
         )
         self.validate_destination_volume_name(destination_volume)
         if source_alias == destination_alias:
-            raise CockpitError(tr("transfer copies between different accounts only"))
+            raise AccountManagerError(tr("transfer copies between different accounts only"))
         if volume.startswith("-") or destination_volume.startswith("-"):
-            raise CockpitError(tr("volume names must not start with '-'"))
+            raise AccountManagerError(tr("volume names must not start with '-'"))
 
         selection = PathSelection(include, exclude)
         workers = worker_count(workers, remote=remote)
@@ -365,7 +365,7 @@ class VolumeTransfer:
                 set(self.sdk.list_volume_names(destination_alias, environment=destination_environment)),
             )
         if volume not in catalog[0]:
-            raise CockpitError(
+            raise AccountManagerError(
                 tr("volume {volume!r} not found in account {source_alias!r}", volume=volume, source_alias=source_alias)
             )
         inventory = self.sdk.inventory(source_alias, volume, environment=source_environment)
@@ -379,7 +379,7 @@ class VolumeTransfer:
         validate_inventory(destination_volume, destination)
         conflicts = (source.files.keys() & destination.directories) | (source.directories & destination.files.keys())
         if conflicts:
-            raise CockpitError(tr("path is both a file and a directory across the two volumes: {path!r}", path=min(conflicts)))
+            raise AccountManagerError(tr("path is both a file and a directory across the two volumes: {path!r}", path=min(conflicts)))
         accounts = self.sdk.cli.accounts
         state = TransferState(
             self.store,
@@ -478,9 +478,9 @@ class VolumeTransfer:
     def _require_unblocked(self, plan: TransferPlan, force: bool) -> None:
         if plan.needs_force() and not force:
             names = plan.conflicts or plan.foreign
-            raise CockpitError(
+            raise AccountManagerError(
                 tr(
-                    "destination volume {destination_volume!r} already has data that modal-cockpit did not copy "
+                    "destination volume {destination_volume!r} already has data that modal-multi-account-manager did not copy "
                     "({count} files, for example {names}); use --force to merge/overwrite or choose --dest-volume",
                     destination_volume=plan.destination_volume,
                     count=len(plan.conflicts) + len(plan.foreign),
@@ -494,6 +494,7 @@ class VolumeTransfer:
             yield
             return
         self.store.ensure_layout()
+        # Coordinate transfers with older releases sharing this store.
         with exclusive_lock(self.store.root / "modal-cockpit-transfer.lock"):
             yield
 
@@ -561,7 +562,7 @@ class VolumeTransfer:
         """Copy several volumes, or every volume of the source account when ``volumes`` is None."""
 
         if source_alias == destination_alias:
-            raise CockpitError(tr("transfer copies between different accounts only"))
+            raise AccountManagerError(tr("transfer copies between different accounts only"))
         with self._transfer_lock(dry_run), self.sdk.session():
             source_names = set(self.sdk.list_volume_names(source_alias, environment=source_environment))
             names = sorted(source_names) if volumes is None else list(
@@ -572,7 +573,7 @@ class VolumeTransfer:
             for volume in names:
                 self.validate_destination_volume_name(volume)
                 if volume.startswith("-"):
-                    raise CockpitError(
+                    raise AccountManagerError(
                         tr(
                             "volume name {volume!r} starts with '-'; such a volume cannot be passed to Modal CLI safely",
                             volume=volume,
@@ -611,9 +612,9 @@ class VolumeTransfer:
             for plan, state in planned:
                 try:
                     results.append(self._execute(plan, state, force=force, staging_parent=staging_parent, verify=verify or verify_full))
-                except CockpitError as exc:
+                except AccountManagerError as exc:
                     completed = ", ".join(item["source_volume"] for item in results) or "(none)"
-                    raise CockpitError(
+                    raise AccountManagerError(
                         tr(
                             "transfer of volume {volume!r} failed after {done}/{total} successful volumes "
                             "[{completed}]: {exc}",
@@ -633,7 +634,7 @@ class VolumeTransfer:
         free = shutil.disk_usage(parent).free
         needed = size + size // 20 + (64 << 20)
         if free < needed:
-            raise CockpitError(
+            raise AccountManagerError(
                 tr(
                     "not enough free space for staging in {parent}: {needed} needed, {free} free; choose "
                     "another disk with --staging-dir or use --remote",
@@ -658,7 +659,7 @@ class VolumeTransfer:
         if remote:
             source_token = self.sdk.cli.accounts.account_token(plan.source_account)
             if source_token is None:
-                raise CockpitError(
+                raise AccountManagerError(
                     tr(
                         "--remote needs a source account with token credentials; {alias!r} uses another kind of "
                         "authorization",
@@ -700,7 +701,7 @@ class VolumeTransfer:
             if remote:
                 wrong.extend(sorted(set(plan.directories) - final.directories))
             if wrong:
-                raise CockpitError(
+                raise AccountManagerError(
                     tr(
                         "destination volume {volume!r} is incomplete after the copy: {names}",
                         volume=plan.destination_volume,
@@ -711,7 +712,7 @@ class VolumeTransfer:
                 known = set(expected) | set(state.files)
                 unexpected = sorted(path for path in final.files if path not in known and plan.selection.matches(path))
                 if unexpected:
-                    raise CockpitError(
+                    raise AccountManagerError(
                         tr(
                             "verification failed: the destination has files that are not in the source: {names}",
                             names=self._quote_names(unexpected),
@@ -738,8 +739,8 @@ class VolumeTransfer:
         finally:
             journal.unlink(missing_ok=True)
 
-    def _verification_failed(self, names: Sequence[str]) -> CockpitError:
-        return CockpitError(
+    def _verification_failed(self, names: Sequence[str]) -> AccountManagerError:
+        return AccountManagerError(
             tr(
                 "verification failed for {count} files ({names}); the destination was not rolled back",
                 count=len(names),
@@ -768,7 +769,7 @@ class VolumeTransfer:
         for item, local, digest in files:
             previous = observed.get(item.path)
             if item.allowed and (previous is None or previous[1] not in item.allowed):
-                raise CockpitError(tr("destination file {path!r} changed; use --force to overwrite", path=item.path))
+                raise AccountManagerError(tr("destination file {path!r} changed; use --force to overwrite", path=item.path))
             if previous == (item.size, digest):
                 self._kept(plan, state, item, digest)
             else:
@@ -821,7 +822,7 @@ class VolumeTransfer:
                 self._kept(plan, state, item, digest)
                 kept.add(item.path)
             elif item.allowed and digest not in item.allowed:
-                raise CockpitError(tr("destination file {path!r} changed; use --force to overwrite", path=item.path))
+                raise AccountManagerError(tr("destination file {path!r} changed; use --force to overwrite", path=item.path))
         if kept:
             state.save()
         return [item for item in group if item.path not in kept]
@@ -839,7 +840,7 @@ class VolumeTransfer:
         )
         changed = [item.path for item, (size, _) in zip(group, downloaded, strict=True) if size != item.size]
         if changed:
-            raise CockpitError(
+            raise AccountManagerError(
                 tr(
                     "download of volume {volume!r} is incomplete: sizes differ for {names}",
                     volume=plan.source_volume, names=self._quote_names(changed),
@@ -923,12 +924,12 @@ class VolumeTransfer:
                 state.save()
             elif kind == "results":
                 if event["batch"] != len(completed) or event["start"] != len(received):
-                    raise CockpitError(tr("the Modal SDK helper returned malformed output during {operation}", operation="copy"))
+                    raise AccountManagerError(tr("the Modal SDK helper returned malformed output during {operation}", operation="copy"))
                 received.extend(event["items"])
             elif kind == "batch":
                 index = int(event["index"])
                 if index != len(completed) or index >= len(groups) or len(received) != len(groups[index]):
-                    raise CockpitError(tr("the Modal SDK helper returned malformed output during {operation}", operation="copy"))
+                    raise AccountManagerError(tr("the Modal SDK helper returned malformed output during {operation}", operation="copy"))
                 completed.add(index)
                 group = groups[index]
                 for item, result in zip(group, received, strict=True):
@@ -957,10 +958,10 @@ class VolumeTransfer:
             extra_secrets=source_token,
         )
         if len(completed) != len(groups) or outcome.get("files") != len(plan.copy):
-            raise CockpitError(tr("the Modal SDK helper returned malformed output during {operation}", operation="copy"))
+            raise AccountManagerError(tr("the Modal SDK helper returned malformed output during {operation}", operation="copy"))
         progress(totals["files"], totals["base"], final=True)
         if problems["size"]:
-            raise CockpitError(
+            raise AccountManagerError(
                 tr(
                     "download of volume {volume!r} is incomplete: sizes differ for {names}",
                     volume=plan.source_volume,

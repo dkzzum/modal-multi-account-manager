@@ -1,6 +1,6 @@
-# modal-cockpit
+# Modal Multi-Account Manager
 
-`modal-cockpit` — локальный CLI-инструмент для безопасного управления несколькими аккаунтами [Modal](https://modal.com/) и переключения между ними в одно действие. Он использует штатную multi-profile модель Modal и добавляет зашифрованные снапшоты аккаунтов, backup перед изменениями, блокировку от параллельных операций, атомарную запись, изолированный запуск команд под разными аккаунтами и copy-first перенос Modal Volumes между аккаунтами.
+Управляйте несколькими аккаунтами [Modal](https://modal.com/) CLI, запускайте команды под разными аккаунтами параллельно, сохраняйте и восстанавливайте профили из зашифрованных резервных копий и копируйте Modal Volumes между аккаунтами. Команда для запуска — `modal-multi-account-manager`.
 
 Инструмент работает с авторизацией **Modal CLI/API**, то есть с профилями в `~/.modal.toml`. Он не управляет cookie/browser-сессиями веб-интерфейса modal.com.
 
@@ -8,13 +8,13 @@ English documentation: [README.md](README.md).
 
 ## Инструкция для coding agents
 
-В [AGENTS.md](AGENTS.md) лежит готовая инструкция для агентов: запускать аккаунтные команды Modal через `modal-cockpit exec` вместо bare `modal`, не управлять секретами вручную и соблюдать строгие правила безопасности при переносе volumes. Скопируйте этот файл в репозитории, где агенты должны работать с Modal через `modal-cockpit`, или перенесите нужные разделы в существующий `AGENTS.md` такого репозитория.
+В [AGENTS.md](AGENTS.md) лежит готовая инструкция для агентов: запускать аккаунтные команды Modal через `modal-multi-account-manager exec` вместо bare `modal`, не управлять секретами вручную и соблюдать строгие правила безопасности при переносе volumes. Скопируйте этот файл в репозитории, где агенты должны работать с Modal через `modal-multi-account-manager`, или перенесите нужные разделы в существующий `AGENTS.md` такого репозитория.
 
 ## Почему не просто `modal profile activate`
 
-У Modal уже есть штатные профили и команда `modal profile activate`. `modal-cockpit` не заменяет эту модель, а делает её безопаснее и удобнее:
+У Modal уже есть штатные профили и команда `modal profile activate`. `modal-multi-account-manager` не заменяет эту модель, а делает её безопаснее и удобнее:
 
-- encrypted snapshot каждого управляемого профиля в `~/.modal-cockpit`;
+- encrypted snapshot каждого управляемого профиля в локальном хранилище;
 - encrypted backup всего `~/.modal.toml` перед каждым изменением;
 - восстановление профиля, если его секция была удалена из конфигурации;
 - синхронизация rotated/изменённых токенов из live-конфигурации перед переключением;
@@ -33,30 +33,34 @@ English documentation: [README.md](README.md).
 Установите команду для своего пользователя через [uv](https://docs.astral.sh/uv/) или `pipx`. Она получит отдельное окружение и появится в `PATH`:
 
 ```bash
-uv tool install git+https://github.com/dkzzum/modal-cockpit
+uv tool install git+https://github.com/dkzzum/modal-multi-account-manager
 # или
-pipx install git+https://github.com/dkzzum/modal-cockpit
+pipx install git+https://github.com/dkzzum/modal-multi-account-manager
 ```
 
 Проверить и позже обновить:
 
 ```bash
-modal-cockpit --version
-modal-cockpit doctor
-uv tool upgrade modal-cockpit      # или: pipx upgrade modal-cockpit
+modal-multi-account-manager --version
+modal-multi-account-manager doctor
+uv tool upgrade modal-multi-account-manager      # или: pipx upgrade modal-multi-account-manager
 ```
 
-`doctor` сообщает, есть ли `modal-cockpit` в `PATH`, и предупреждает, если в `PATH` лежит другая версия, а не та, которую вы запускаете.
+`doctor` сообщает, есть ли `modal-multi-account-manager` в `PATH`, и предупреждает, если в `PATH` лежит другая версия, а не та, которую вы запускаете.
 
 Для разработки используйте клон исходного кода (см. [Разработка](#разработка)):
 
 ```bash
-git clone https://github.com/dkzzum/modal-cockpit.git
-cd modal-cockpit
+git clone https://github.com/dkzzum/modal-multi-account-manager.git
+cd modal-multi-account-manager
 python3 -m venv .venv
 .venv/bin/pip install -e '.[dev]'
-.venv/bin/modal-cockpit --help
+.venv/bin/modal-multi-account-manager --help
 ```
+
+### Переход с `modal-cockpit`
+
+Установите новый пакет и замените команду в скриптах на `modal-multi-account-manager`. Если уже есть хранилище `~/.modal-cockpit`, а новое хранилище по умолчанию ещё не создано, утилита откроет его на месте. Профили, зашифрованные резервные копии и журналы переноса будут доступны сразу. Переменные `MODAL_COCKPIT_HOME`, `MODAL_COCKPIT_LANG`, `MODAL_COCKPIT_BACKUP_KEEP` и `MODAL_COCKPIT_MODAL_PYTHON` по-прежнему поддерживаются. Соответствующие переменные с префиксом `MODAL_MULTI_ACCOUNT_MANAGER_` имеют приоритет.
 
 ## Быстрый старт
 
@@ -65,25 +69,25 @@ python3 -m venv .venv
 Если уже выполнен `modal token new` или `modal token set`:
 
 ```bash
-modal-cockpit capture personal
+modal-multi-account-manager capture personal
 ```
 
 Если не передать alias, используется имя текущего Modal profile:
 
 ```bash
-modal-cockpit capture
+modal-multi-account-manager capture
 ```
 
 Можно явно сохранить неактивный профиль:
 
 ```bash
-modal-cockpit capture work --profile my-workspace
+modal-multi-account-manager capture work --profile my-workspace
 ```
 
 ### 2. Добавить аккаунт через browser-login Modal
 
 ```bash
-modal-cockpit login work --activate
+modal-multi-account-manager login work --activate
 ```
 
 Команда запускает `modal token new --no-activate` во временной изолированной копии конфигурации, а затем атомарно сливает полученную секцию в настоящий `~/.modal.toml`. Это защищает основной файл от прямой неатомичной записи во время интерактивного входа.
@@ -91,7 +95,7 @@ modal-cockpit login work --activate
 Можно передать TTL токена:
 
 ```bash
-modal-cockpit login work --expires-in 7d --activate
+modal-multi-account-manager login work --expires-in 7d --activate
 ```
 
 ### 3. Добавить token вручную
@@ -99,13 +103,13 @@ modal-cockpit login work --expires-in 7d --activate
 Безопасный ввод без отображения секрета:
 
 ```bash
-modal-cockpit add work
+modal-multi-account-manager add work
 ```
 
 Или через stdin:
 
 ```bash
-printf '%s\n%s\n' "$MODAL_TOKEN_ID" "$MODAL_TOKEN_SECRET" | modal-cockpit add work --token-id - --token-secret -
+printf '%s\n%s\n' "$MODAL_TOKEN_ID" "$MODAL_TOKEN_SECRET" | modal-multi-account-manager add work --token-id - --token-secret -
 ```
 
 Передача `--token-id/--token-secret` прямо в командной строке поддерживается, но не рекомендуется: значения могут попасть в shell history и список процессов.
@@ -113,9 +117,9 @@ printf '%s\n%s\n' "$MODAL_TOKEN_ID" "$MODAL_TOKEN_SECRET" | modal-cockpit add wo
 ### 4. Переключение в одно действие
 
 ```bash
-modal-cockpit switch work
+modal-multi-account-manager switch work
 # или короче/привычнее:
-modal-cockpit use work
+modal-multi-account-manager use work
 ```
 
 Что происходит внутри:
@@ -131,25 +135,25 @@ modal-cockpit use work
 Проверить результат:
 
 ```bash
-modal-cockpit current
-modal-cockpit list
+modal-multi-account-manager current
+modal-multi-account-manager list
 ```
 
 Чтобы сначала проверить целевой аккаунт через Modal, используйте `--verify`. При ошибке, отсутствии идентификатора workspace или несовпадении с сохранённым идентификатором активным останется прежний профиль:
 
 ```bash
-modal-cockpit switch work --verify
+modal-multi-account-manager switch work --verify
 ```
 
 ### 5. Параллельная работа без глобального переключения
 
 В Modal 1.7.1 профиль также может использовать `access_token` или пару `oidc_token_file` и `oidc_trust_id`. Это отдельные способы авторизации: при замене токена утилита не смешивает их в одном профиле. Сам файл OIDC в резервную копию **не входит**. По умолчанию `exec` удаляет унаследованные `MODAL_ACCESS_TOKEN`, `MODAL_OIDC_TOKEN_FILE` и `MODAL_OIDC_TRUST_ID`. Переменные `MODAL_EXTRA_CA_CERT_FILE` и `MODAL_EXTRA_CA_CERT_DIR` удаляются даже с `--keep-env`. Дополнительные доверенные сертификаты задавайте в нужном профиле.
 
-`exec` выставляет `MODAL_PROFILE` и управляемый `MODAL_CONFIG_PATH` только для одной команды. По умолчанию он также удаляет credential overrides и transport overrides (`MODAL_ENVIRONMENT`, `MODAL_SERVER_URL`, `MODAL_STREAMS_URL`, `MODAL_OVERRIDE_HEADERS`, `MODAL_DISABLE_API_PROXY`), чтобы унаследованное состояние shell не отправило команду в другой аккаунт или endpoint. Также удаляются runtime-переменные контейнера Modal (`MODAL_IS_REMOTE`, `MODAL_TASK_ID`, `MODAL_SYNC_ENTRYPOINT` и подобные), поэтому `exec` ведёт себя как локальный CLI даже внутри контейнера Modal. Остальные optional feature flags Modal сознательно наследуются; `--keep-env` нужен только если осознанно требуется сохранить и credential variables. Код выхода дочерней команды возвращается без изменений (`127` — команда не найдена, `126` — не исполняемая, `128+N` — завершена сигналом `N`). Сигналы остановки доходят до команды ровно один раз: Ctrl-C и другие сигналы, отправленные всей группе процессов, команда обрабатывает сама, поэтому Modal может штатно остановить app, а `SIGINT`/`SIGTERM`/`SIGHUP`, отправленные только modal-cockpit (supervisor, `kill PID`), пересылаются ей. Команда `env` выводит соответствующие `unset`:
+`exec` выставляет `MODAL_PROFILE` и управляемый `MODAL_CONFIG_PATH` только для одной команды. По умолчанию он также удаляет credential overrides и transport overrides (`MODAL_ENVIRONMENT`, `MODAL_SERVER_URL`, `MODAL_STREAMS_URL`, `MODAL_OVERRIDE_HEADERS`, `MODAL_DISABLE_API_PROXY`), чтобы унаследованное состояние shell не отправило команду в другой аккаунт или endpoint. Также удаляются runtime-переменные контейнера Modal (`MODAL_IS_REMOTE`, `MODAL_TASK_ID`, `MODAL_SYNC_ENTRYPOINT` и подобные), поэтому `exec` ведёт себя как локальный CLI даже внутри контейнера Modal. Остальные optional feature flags Modal сознательно наследуются; `--keep-env` нужен только если осознанно требуется сохранить и credential variables. Код выхода дочерней команды возвращается без изменений (`127` — команда не найдена, `126` — не исполняемая, `128+N` — завершена сигналом `N`). Сигналы остановки доходят до команды ровно один раз: Ctrl-C и другие сигналы, отправленные всей группе процессов, команда обрабатывает сама, поэтому Modal может штатно остановить app, а `SIGINT`/`SIGTERM`/`SIGHUP`, отправленные только modal-multi-account-manager (supervisor, `kill PID`), пересылаются ей. Команда `env` выводит соответствующие `unset`:
 
 ```bash
-modal-cockpit exec personal -- modal app list
-modal-cockpit exec work -- modal volume ls
+modal-multi-account-manager exec personal -- modal app list
+modal-multi-account-manager exec work -- modal volume ls
 ```
 
 Так можно одновременно запускать команды в разных workspace/аккаунтах, не меняя глобальный активный профиль.
@@ -157,7 +161,7 @@ modal-cockpit exec work -- modal volume ls
 Для текущего shell:
 
 ```bash
-eval "$(modal-cockpit env work)"
+eval "$(modal-multi-account-manager env work)"
 ```
 
 Вернуться к файловому активному профилю:
@@ -166,7 +170,7 @@ eval "$(modal-cockpit env work)"
 unset MODAL_PROFILE
 ```
 
-Если `MODAL_PROFILE` уже установлен в shell, он имеет приоритет над `active = true` в файле. `modal-cockpit current` и `doctor` явно показывают такой override.
+Если `MODAL_PROFILE` уже установлен в shell, он имеет приоритет над `active = true` в файле. `modal-multi-account-manager current` и `doctor` явно показывают такой override.
 
 ## Копирование volumes между аккаунтами
 
@@ -175,15 +179,15 @@ unset MODAL_PROFILE
 Сначала посмотрите, что произойдёт. Эта команда читает оба аккаунта, ничего не меняет и возвращает код `2`, если настоящий запуск был бы отклонён без `--force`:
 
 ```bash
-modal-cockpit transfer personal work my-volume --dry-run
+modal-multi-account-manager transfer personal work my-volume --dry-run
 ```
 
 Скопировать один volume, несколько или все:
 
 ```bash
-modal-cockpit transfer personal work my-volume --verify --yes
-modal-cockpit transfer personal work datasets checkpoints --verify --yes
-modal-cockpit transfer personal work --all-volumes --verify --yes
+modal-multi-account-manager transfer personal work my-volume --verify --yes
+modal-multi-account-manager transfer personal work datasets checkpoints --verify --yes
+modal-multi-account-manager transfer personal work --all-volumes --verify --yes
 ```
 
 После обрыва повторите ту же команду. Журнал хранит последнюю подтверждённую версию отдельно от незавершённой попытки. Если результат записи неизвестен, программа сверит SHA-256 даже без `--verify`. При конфликте выясните, кому принадлежит файл, а не добавляйте `--force` автоматически. `--dry-run` оценивает работу по метаданным: проверка содержимого при переносе ещё может выявить конфликт.
@@ -193,9 +197,9 @@ modal-cockpit transfer personal work --all-volumes --verify --yes
 Например, перенесите последний чекпойнт и конфигурацию, не дожидаясь копирования всего архива:
 
 ```bash
-modal-cockpit transfer personal work training --include checkpoints/latest --include config.json --exclude '*.tmp' --dry-run
-modal-cockpit transfer personal work training --include checkpoints/latest --include config.json --exclude '*.tmp' --verify --yes
-modal-cockpit compare personal work training --include checkpoints/latest --include config.json --exclude '*.tmp' --checksum
+modal-multi-account-manager transfer personal work training --include checkpoints/latest --include config.json --exclude '*.tmp' --dry-run
+modal-multi-account-manager transfer personal work training --include checkpoints/latest --include config.json --exclude '*.tmp' --verify --yes
+modal-multi-account-manager compare personal work training --include checkpoints/latest --include config.json --exclude '*.tmp' --checksum
 ```
 
 - Пути задаются от корня тома, с учётом регистра. Маски берите в кавычки: `*` может совпадать и с `/`, и с начальной точкой. Выбор каталога распространяется на всё его содержимое. Можно повторять `--include` и `--exclude`; исключения приоритетнее. Если в одном из указанных томов нет ни одного подходящего пути, команда остановится.
@@ -214,38 +218,38 @@ modal-cockpit compare personal work training --include checkpoints/latest --incl
 `--remote` копирует **внутри Modal**:
 
 ```bash
-modal-cockpit transfer personal work my-volume --remote --verify --yes
+modal-multi-account-manager transfer personal work my-volume --remote --verify --yes
 ```
 
 Функция в целевом аккаунте сначала скачивает порцию на временный диск контейнера (до 8 ГиБ или один файл большего размера), затем записывает её в целевой volume. Содержимое файлов через ваш компьютер не проходит. Особенности:
 
-- токен исходного аккаунта передаётся в Modal как secret временного приложения в целевом аккаунте. Используйте `--remote` между своими аккаунтами, а если целевым workspace может управлять кто-то ещё, после переноса выпустите новый токен исходного аккаунта (`modal-cockpit login <alias>`);
+- токен исходного аккаунта передаётся в Modal как secret временного приложения в целевом аккаунте. Используйте `--remote` между своими аккаунтами, а если целевым workspace может управлять кто-то ещё, после переноса выпустите новый токен исходного аккаунта (`modal-multi-account-manager login <alias>`);
 - функция тратит несколько CPU-минут целевого аккаунта;
 - исходный аккаунт должен использовать пару ID и секрета токена Modal, а не OAuth, OIDC или `access_token`.
 
 ### Остальные опции
 
 ```bash
-modal-cockpit transfer personal work my-volume --dest-volume rescued-volume --yes
-modal-cockpit transfer personal work my-volume --staging-dir /path/to/large/disk --yes
-modal-cockpit transfer personal work my-volume --source-env main --dest-env main --yes
-modal-cockpit transfer personal work my-volume --force --yes       # слить с volume, где уже есть другие данные
-modal-cockpit transfer personal work my-volume --no-resume --force --yes   # забыть прошлые запуски и скопировать всё заново
-modal-cockpit transfer personal work my-volume --dry-run --json
-modal-cockpit transfer personal work my-volume --verify-full --yes
+modal-multi-account-manager transfer personal work my-volume --dest-volume rescued-volume --yes
+modal-multi-account-manager transfer personal work my-volume --staging-dir /path/to/large/disk --yes
+modal-multi-account-manager transfer personal work my-volume --source-env main --dest-env main --yes
+modal-multi-account-manager transfer personal work my-volume --force --yes       # слить с volume, где уже есть другие данные
+modal-multi-account-manager transfer personal work my-volume --no-resume --force --yes   # забыть прошлые запуски и скопировать всё заново
+modal-multi-account-manager transfer personal work my-volume --dry-run --json
+modal-multi-account-manager transfer personal work my-volume --verify-full --yes
 ```
 
 ### Что нужно знать
 
 - Новый том наследует версию VolumeFS источника, если она известна. Существующий том сохраняет свою версию. Если версии различаются, это видно в `--dry-run` и результате переноса.
-- Без `--force` в выбранной части целевого тома должны быть только файлы, которые скопировал modal-cockpit, либо она должна быть пустой. `--force` перезаписывает файлы с теми же путями и сохраняет остальные: это слияние, а не зеркало.
-- Зашифрованный журнал в `~/.modal-cockpit/transfers/` привязан к обоим аккаунтам, профилям, окружениям и именам томов. Версии 0.6 и 0.7 читают журналы 0.5, но после записи в новом формате версия 0.5 не сможет продолжить этот перенос.
+- Без `--force` в выбранной части целевого тома должны быть только файлы, которые скопировал modal-multi-account-manager, либо она должна быть пустой. `--force` перезаписывает файлы с теми же путями и сохраняет остальные: это слияние, а не зеркало.
+- Зашифрованный журнал в `~/.modal-multi-account-manager/transfers/` привязан к обоим аккаунтам, профилям, окружениям и именам томов. Версии 0.6 и 0.7 читают журналы 0.5, но после записи в новом формате версия 0.5 не сможет продолжить этот перенос.
 - `--verify` читает скопированные файлы обратно и сверяет SHA-256. Для уже проверенных файлов программа доверяет размеру и времени изменения источника и размеру копии. `--verify-full` перечитывает обе стороны, даже когда метаданные совпадают. Это дополнительный трафик. Идентичные файлы считаются пропущенными. Если изменился источник, подтверждённая копия обновляется. Неизвестные изменения в целевом файле блокируют перезапись без `--force`.
 - В конце копирования destination перечисляется ещё раз: отсутствующий файл или неверный размер — ошибка даже без `--verify`.
 - Копируются только обычные файлы и директории. Symlink, FIFO, socket и небезопасные пути (абсолютные, с `..`) останавливают перенос до начала копирования. Время изменения и права доступа не сохраняются. Пустые директории воссоздаёт только `--remote`.
 - Сначала остановите запись **в оба тома**. Проверка и запись не атомарны. Перенос не создаёт моментальный снимок и не откатывает уже сделанные записи при ошибке.
 - Локальный staging содержит открытые данные, пока копируется порция. Он удаляется при завершении, Ctrl-C, `SIGTERM` и `SIGHUP`; после `SIGKILL` или отключения питания остатки покажет `doctor`. Свободное место проверяется до начала копирования.
-- Для `transfer` и `compare` нужен Modal CLI: небольшие вспомогательные скрипты запускаются его интерпретатором Python, путь к которому читается из исполняемого файла `modal`. Если найти его не удаётся, укажите в `MODAL_COCKPIT_MODAL_PYTHON` другой Python, в котором импортируется `modal`. Офлайн-проверки совместимости пройдены с Modal 1.6.0, 1.6.4 и 1.7.1.
+- Для `transfer` и `compare` нужен Modal CLI: небольшие вспомогательные скрипты запускаются его интерпретатором Python, путь к которому читается из исполняемого файла `modal`. Если найти его не удаётся, укажите в `MODAL_MULTI_ACCOUNT_MANAGER_MODAL_PYTHON` другой Python, в котором импортируется `modal`. Офлайн-проверки совместимости пройдены с Modal 1.6.0, 1.6.4 и 1.7.1.
 - Исходный аккаунт по-прежнему должен иметь возможность читать volume: перенос не обходит биллинговые ограничения и ограничения доступа Modal. Устаревшие `modal.NetworkFileSystem` не поддерживаются.
 
 ## Что ещё есть в старом аккаунте
@@ -253,10 +257,10 @@ modal-cockpit transfer personal work my-volume --verify-full --yes
 Volumes — не всё, что хранит аккаунт. `compare` показывает, что есть в исходном аккаунте и чего нет в целевом:
 
 ```bash
-modal-cockpit compare personal work
-modal-cockpit compare personal work --volumes-only
-modal-cockpit compare personal work datasets checkpoints --checksum
-modal-cockpit compare personal work training --dest-volume restored --checksum --json
+modal-multi-account-manager compare personal work
+modal-multi-account-manager compare personal work --volumes-only
+modal-multi-account-manager compare personal work datasets checkpoints --checksum
+modal-multi-account-manager compare personal work training --dest-volume restored --checksum --json
 ```
 
 Имена томов, фильтры путей или `--volumes-only` ограничивают сравнение томами: запросов к секретам, приложениям и окружениям не будет. В JSON область проверки указана в `scope` (`volumes` или `account`), способ — в `check` (`metadata` или `sha256`). Сравнение одностороннее: лишние файлы в целевом аккаунте допустимы. Пустые директории и права не сравниваются.
@@ -266,38 +270,38 @@ modal-cockpit compare personal work training --dest-volume restored --checksum -
 Сравниваются volumes (пути, размеры файлов и версии VolumeFS, если известны), secrets, развёрнутые приложения и environments. Нехватка ресурсов или несовпадение известных версий даёт код `1`. Перенос в существующий том не изменит его версию. `compare` и `transfer --dry-run` используют отдельный временный конфиг для каждого аккаунта, не восстанавливая и не синхронизируя локальные профили. Modal не отдаёт значения secrets, поэтому их нужно создать заново вручную, а приложения — развернуть из исходного кода:
 
 ```bash
-modal-cockpit exec work -- modal secret create my-secret KEY=value
-modal-cockpit exec work -- modal deploy app.py
+modal-multi-account-manager exec work -- modal secret create my-secret KEY=value
+modal-multi-account-manager exec work -- modal deploy app.py
 ```
 
 ## Поддерживаемые платформы
 
-`modal-cockpit` поддерживает POSIX-системы (Linux и macOS). На non-POSIX системах он fail-closed, а не silently отключает lock и permission checks. На macOS Intel установка pinned `cryptography` может потребовать Rust/native toolchain, потому что современные upstream wheels публикуются только для Apple Silicon.
+`modal-multi-account-manager` поддерживает POSIX-системы (Linux и macOS). На non-POSIX системах он fail-closed, а не silently отключает lock и permission checks. На macOS Intel установка pinned `cryptography` может потребовать Rust/native toolchain, потому что современные upstream wheels публикуются только для Apple Silicon.
 
 ## Восстановление и backups
 
 Ручной backup:
 
 ```bash
-modal-cockpit backup --reason before-rotation
+modal-multi-account-manager backup --reason before-rotation
 ```
 
 Список:
 
 ```bash
-modal-cockpit backups
+modal-multi-account-manager backups
 ```
 
-Каждый backup хранит credentials, которые были в config на тот момент, — они расшифровываются локальным ключом. Поэтому их число ограничено: modal-cockpit делает backup перед каждым изменением конфига и хранит 20 самых новых таких автоматических backups, удаляя более старые. В `MODAL_COCKPIT_BACKUP_KEEP` можно задать другое число или `all`, чтобы хранить все. Ручные backups (`modal-cockpit backup`) автоматически не удаляются никогда. После ротации или отзыва токенов удаляйте старые backups явно:
+Каждый backup хранит credentials, которые были в config на тот момент, — они расшифровываются локальным ключом. Поэтому их число ограничено: modal-multi-account-manager делает backup перед каждым изменением конфига и хранит 20 самых новых таких автоматических backups, удаляя более старые. В `MODAL_MULTI_ACCOUNT_MANAGER_BACKUP_KEEP` можно задать другое число или `all`, чтобы хранить все. Ручные backups (`modal-multi-account-manager backup`) автоматически не удаляются никогда. После ротации или отзыва токенов удаляйте старые backups явно:
 
 ```bash
-modal-cockpit backups --prune --keep 20 --yes
+modal-multi-account-manager backups --prune --keep 20 --yes
 ```
 
 Восстановление всего `~/.modal.toml` из backup:
 
 ```bash
-modal-cockpit restore <backup-id> --yes
+modal-multi-account-manager restore <backup-id> --yes
 ```
 
 Перед restore автоматически создаётся ещё один backup текущего состояния.
@@ -309,7 +313,7 @@ modal-cockpit restore <backup-id> --yes
 Повреждённая live-секция (например, нет `token_secret` или смешаны token и OAuth) никогда не перезаписывает снапшот с credentials: `switch` и `exec` восстанавливают её credentials из снапшота и сохраняют остальные live-настройки. Если нужно осознанно принять восстановленные live-credentials в encrypted snapshots, выполните:
 
 ```bash
-modal-cockpit sync
+modal-multi-account-manager sync
 ```
 
 Явные команды записи снапшотов (`capture`, `add`, `login`) всегда записывают снапшот, потому что они выражают осознанное намерение пользователя.
@@ -317,7 +321,7 @@ modal-cockpit sync
 Если секция профиля была удалена, обычный `switch` восстановит её из снапшота. Если секция существует, но повреждена/устарела и нужно вернуть именно сохранённую версию:
 
 ```bash
-modal-cockpit switch work --force-snapshot
+modal-multi-account-manager switch work --force-snapshot
 ```
 
 Это деструктивно по отношению к текущей live-секции, поэтому перед записью всегда создаётся backup.
@@ -325,28 +329,28 @@ modal-cockpit switch work --force-snapshot
 ## Диагностика
 
 ```bash
-modal-cockpit doctor
+modal-multi-account-manager doctor
 ```
 
 Строгий режим с ненулевым кодом возврата при warnings/errors:
 
 ```bash
-modal-cockpit doctor --strict
+modal-multi-account-manager doctor --strict
 ```
 
 Исправить права основного конфига до `0600`:
 
 ```bash
-modal-cockpit doctor --fix-permissions
+modal-multi-account-manager doctor --fix-permissions
 ```
 
 Можно спросить и сам Modal. `--online` проверяет для каждого аккаунта, что Modal принимает credentials и что они по-прежнему принадлежат тому же workspace:
 
 ```bash
-modal-cockpit doctor --online
+modal-multi-account-manager doctor --online
 ```
 
-Первая сетевая проверка записывает workspace каждого аккаунта (его показывает `list`). Если следующая проверка обнаружит под тем же аккаунтом credentials другого workspace, например после `modal token new` не в той сессии браузера, это будет ошибкой. Если изменение намеренное, примите его командой `modal-cockpit capture <alias> --profile <profile>`. `switch <alias> --verify` выполняет ту же проверку для одного аккаунта. Если у токена есть срок действия, он тоже записывается, и `doctor` предупреждает о нём в последние семь дней, в том числе без `--online`.
+Первая сетевая проверка записывает workspace каждого аккаунта (его показывает `list`). Если следующая проверка обнаружит под тем же аккаунтом credentials другого workspace, например после `modal token new` не в той сессии браузера, это будет ошибкой. Если изменение намеренное, примите его командой `modal-multi-account-manager capture <alias> --profile <profile>`. `switch <alias> --verify` выполняет ту же проверку для одного аккаунта. Если у токена есть срок действия, он тоже записывается, и `doctor` предупреждает о нём в последние семь дней, в том числе без `--online`.
 
 `doctor` проверяет:
 
@@ -356,7 +360,7 @@ modal-cockpit doctor --online
 - права конфигурации;
 - читаемость encrypted snapshots;
 - `MODAL_PROFILE` и credential env overrides;
-- есть ли сам `modal-cockpit` в `PATH` и той же ли он версии;
+- есть ли сам `modal-multi-account-manager` в `PATH` и той же ли он версии;
 - сколько хранится backups и записей о переносах;
 - токен, срок действия которого скоро истекает, если сетевая проверка записала этот срок;
 - stale plaintext temporary directories после прерванных transfer/login. Они показываются в диагностике, но автоматически не удаляются.
@@ -366,11 +370,11 @@ modal-cockpit doctor --online
 По умолчанию сообщения на английском. Доступен русский:
 
 ```bash
-modal-cockpit --lang ru doctor      # одна команда
-export MODAL_COCKPIT_LANG=ru        # все команды в этом shell
+modal-multi-account-manager --lang ru doctor      # одна команда
+export MODAL_MULTI_ACCOUNT_MANAGER_LANG=ru        # все команды в этом shell
 ```
 
-`--lang` указывается перед именем команды и имеет приоритет над `MODAL_COCKPIT_LANG`. От языка зависят сообщения, `--help` и текст `message` в `doctor --json`. Ключи JSON, имена проверок, вывод `env` и коды возврата не меняются, поэтому скриптам стоит опираться на них, а не на текст сообщений. Строки usage и ошибки разбора аргументов, которые печатает сам парсер, остаются на английском.
+`--lang` указывается перед именем команды и имеет приоритет над `MODAL_MULTI_ACCOUNT_MANAGER_LANG`. От языка зависят сообщения, `--help` и текст `message` в `doctor --json`. Ключи JSON, имена проверок, вывод `env` и коды возврата не меняются, поэтому скриптам стоит опираться на них, а не на текст сообщений. Строки usage и ошибки разбора аргументов, которые печатает сам парсер, остаются на английском.
 
 ## Команды
 
@@ -395,20 +399,20 @@ export MODAL_COCKPIT_LANG=ru        # все команды в этом shell
 Глобальные опции ставятся перед командой:
 
 ```bash
-modal-cockpit --home ~/.modal-cockpit --config-path ~/.modal.toml list
+modal-multi-account-manager --home ~/.modal-multi-account-manager --config-path ~/.modal.toml list
 ```
 
 Пути можно также переопределять environment:
 
-- `MODAL_COCKPIT_HOME` — хранилище modal-cockpit;
+- `MODAL_MULTI_ACCOUNT_MANAGER_HOME` — хранилище modal-multi-account-manager;
 - `MODAL_CONFIG_PATH` — путь к Modal config, как у самого Modal.
 
 ## Модель хранения и безопасность
 
-По умолчанию используется:
+Структура хранилища по умолчанию для новых установок:
 
 ```text
-~/.modal-cockpit/
+~/.modal-multi-account-manager/
 ├── accounts/              # encrypted snapshots профилей
 ├── backups/               # encrypted backups всего .modal.toml
 ├── transfers/             # зашифрованные записи о скопированных файлах volumes, для возобновления
@@ -424,7 +428,7 @@ modal-cockpit --home ~/.modal-cockpit --config-path ~/.modal.toml list
 - Modal сам требует plaintext `~/.modal.toml`, поэтому полное шифрование рабочего файла невозможно;
 - `encryption.key` лежит локально рядом с хранилищем; это защищает от случайного копирования/backups наружу, но не от вредоносного процесса с правами того же пользователя;
 - CLI никогда не печатает токены в `list/current/switch`, но при ручной передаче секретов аргументами shell и process table могут их видеть;
-- lock сериализует операции `modal-cockpit`, но не может запретить самому Modal CLI или другому процессу писать файл; поэтому перед записью дополнительно выполняется проверка внешних изменений;
+- lock сериализует операции `modal-multi-account-manager`, но не может запретить самому Modal CLI или другому процессу писать файл; поэтому перед записью дополнительно выполняется проверка внешних изменений;
 - профиль, записанный dotted keys (`name.token_id = ...`) или разнесёнными таблицами, можно активировать, но переписать его секцию (восстановление из снапшота, `add`, `login`, `--force-snapshot`) нельзя — команда остановится с понятной ошибкой, ничего не изменив;
 - `transfer` при `SIGTERM`/`SIGHUP`/Ctrl-C останавливает свой вспомогательный процесс и удаляет plaintext staging; после `SIGKILL` или сбоя питания остатки находит `doctor`.
 
@@ -434,7 +438,7 @@ modal-cockpit --home ~/.modal-cockpit --config-path ~/.modal.toml list
 python3 -m venv .venv
 .venv/bin/pip install -e '.[dev]'
 .venv/bin/pytest
-.venv/bin/ruff check modal_cockpit tests
+.venv/bin/ruff check modal_multi_account_manager tests
 ```
 
 Тесты не используют реальный `~/.modal.toml` и реальные токены. Интеграция `login` проверяется через fake `modal` executable.
@@ -458,8 +462,8 @@ python3 -m venv .venv
 
 Ещё две группы тестов проверяют настоящий Modal CLI:
 
-- `pytest -m contract` запускает установленный `modal` на временном конфиге, без сети. Проверяются формат конфига, смысл `active`, переменные окружения, которые выбирают или подменяют аккаунт, команды и флаги, которыми пользуется modal-cockpit, и части Python SDK, которые вызывают скрипты переноса. Без установленного `modal` группа пропускается. CI запускает её на Modal 1.6.0, 1.6.4 и самой новой версии при каждом push и раз в неделю.
-- `MODAL_COCKPIT_LIVE_SOURCE=<alias> MODAL_COCKPIT_LIVE_DEST=<alias> pytest -m live` работает на двух настоящих управляемых аккаунтах из разных workspaces. Тесты создают volumes `mc-live-<random>`, копируют их и через этот компьютер (с имитацией обрыва), и внутри Modal, независимо сверяют копии, запускают в целевом аккаунте небольшую функцию Modal, которая читает файлы, и удаляют volumes вместе с состоянием переноса. Активный аккаунт не меняется, в CI эта группа не запускается.
+- `pytest -m contract` запускает установленный `modal` на временном конфиге, без сети. Проверяются формат конфига, смысл `active`, переменные окружения, которые выбирают или подменяют аккаунт, команды и флаги, которыми пользуется modal-multi-account-manager, и части Python SDK, которые вызывают скрипты переноса. Без установленного `modal` группа пропускается. CI запускает её на Modal 1.6.0, 1.6.4 и самой новой версии при каждом push и раз в неделю.
+- `MODAL_MULTI_ACCOUNT_MANAGER_LIVE_SOURCE=<alias> MODAL_MULTI_ACCOUNT_MANAGER_LIVE_DEST=<alias> pytest -m live` работает на двух настоящих управляемых аккаунтах из разных workspaces. Тесты создают volumes `mam-live-<random>`, копируют их и через этот компьютер (с имитацией обрыва), и внутри Modal, независимо сверяют копии, запускают в целевом аккаунте небольшую функцию Modal, которая читает файлы, и удаляют volumes вместе с состоянием переноса. Активный аккаунт не меняется, в CI эта группа не запускается.
 
 ## Лицензия
 

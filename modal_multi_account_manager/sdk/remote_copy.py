@@ -2,7 +2,7 @@
 
 This file runs in two places.
 
-Locally modal-cockpit starts it with the Python interpreter of the Modal CLI, in an environment
+Locally modal-multi-account-manager starts it with the Python interpreter of the Modal CLI, in an environment
 pinned to the destination account. It reads one JSON request from stdin, starts an ephemeral app in
 the destination account and calls ``copy_files`` once per batch, relaying what happens as JSON lines
 (see ``volume_worker.py`` for the protocol).
@@ -30,8 +30,8 @@ from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 import modal
 
 MOUNT = "/dst"
-TOKEN_ID_ENV = "MODAL_COCKPIT_SOURCE_TOKEN_ID"
-TOKEN_SECRET_ENV = "MODAL_COCKPIT_SOURCE_TOKEN_SECRET"
+TOKEN_ID_ENV = "MODAL_MULTI_ACCOUNT_MANAGER_SOURCE_TOKEN_ID"
+TOKEN_SECRET_ENV = "MODAL_MULTI_ACCOUNT_MANAGER_SOURCE_TOKEN_SECRET"
 STARTUP_TIMEOUT = 15 * 60
 """Seconds to wait for the first message of a batch: the image may have to be built and a container started."""
 STALL_TIMEOUT = 10 * 60
@@ -60,7 +60,7 @@ def read_request() -> dict:
 
 
 REQUEST = read_request() if LOCAL else {}
-app = modal.App(REQUEST.get("app_name") or "modal-cockpit-transfer")
+app = modal.App(REQUEST.get("app_name") or "modal-multi-account-manager-transfer")
 
 
 def function_options() -> dict:
@@ -78,7 +78,7 @@ def function_options() -> dict:
         )
         secret = modal.Secret.from_dict({TOKEN_ID_ENV: token["id"], TOKEN_SECRET_ENV: token["secret"]})
     else:
-        destination = modal.Volume.from_name("modal-cockpit-destination")
+        destination = modal.Volume.from_name("modal-multi-account-manager-destination")
         secret = modal.Secret.from_dict({})
     return {
         "volumes": {MOUNT: destination},

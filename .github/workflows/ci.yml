@@ -33,7 +33,7 @@ jobs:
           python -m pip install -e '.[dev]'
 
       - name: Ruff
-        run: python -m ruff check modal_cockpit tests
+        run: python -m ruff check modal_multi_account_manager tests
 
       - name: Tests
         run: python -m pytest
@@ -51,7 +51,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e '.[dev]'
       - name: Ruff
-        run: python -m ruff check modal_cockpit tests
+        run: python -m ruff check modal_multi_account_manager tests
       - name: Tests
         run: python -m pytest
 
@@ -83,7 +83,7 @@ jobs:
           echo "$RUNNER_TEMP/modal-bin" >> "$GITHUB_PATH"
       - name: Contract tests against the real Modal CLI (offline)
         env:
-          MODAL_COCKPIT_REQUIRE_MODAL: "1"
+          MODAL_MULTI_ACCOUNT_MANAGER_REQUIRE_MODAL: "1"
         run: |
           modal --version
           python -m pytest -m contract
@@ -105,7 +105,7 @@ jobs:
           tar -tf dist/*.tar.gz | grep 'AGENTS.md'
       - name: Wheel smoke test
         run: |
-          python -m venv /tmp/modal-cockpit-wheel-smoke
-          /tmp/modal-cockpit-wheel-smoke/bin/pip install dist/*.whl
-          /tmp/modal-cockpit-wheel-smoke/bin/modal-cockpit --version
-          /tmp/modal-cockpit-wheel-smoke/bin/python -m modal_cockpit --version
+          python -m venv /tmp/modal-multi-account-manager-wheel-smoke
+          /tmp/modal-multi-account-manager-wheel-smoke/bin/pip install dist/*.whl
+          /tmp/modal-multi-account-manager-wheel-smoke/bin/modal-multi-account-manager --version
+          /tmp/modal-multi-account-manager-wheel-smoke/bin/python -m modal_multi_account_manager --version

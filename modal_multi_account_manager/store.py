@@ -3,7 +3,6 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import os
 import re
 import unicodedata
 from datetime import UTC, date, datetime, time
@@ -15,6 +14,7 @@ from .crypto import LocalCipher, utc_now
 from .errors import CryptoError, StoreError
 from .i18n import tr
 from .isolation import AUTH_METHODS
+from .settings import environment_option
 
 INDEX_VERSION = 1
 ACCOUNT_KIND = "modal-profile"
@@ -23,10 +23,11 @@ BACKUP_KIND = "modal-config-backup"
 
 IDENTITY_FIELDS = ("workspace", "workspace_id", "token_expires_at", "checked_token_id_sha256", "checked_at")
 """What an online check learned about an account. Kept in the index next to the other metadata."""
-BACKUP_KEEP_ENV = "MODAL_COCKPIT_BACKUP_KEEP"
+BACKUP_KEEP_ENV = "MODAL_MULTI_ACCOUNT_MANAGER_BACKUP_KEEP"
 DEFAULT_BACKUP_KEEP = 20
 
 
+# Part of the on-disk snapshot format.
 TOML_TYPE_KEY = "__modal_cockpit_toml_type__"
 TOML_VALUE_KEY = "value"
 
@@ -108,22 +109,23 @@ def slugify(value: str) -> str:
 
 
 def is_automatic_backup(backup_id: str) -> bool:
-    """True for a backup modal-cockpit made on its own before changing the config, false for a manual one."""
+    """True for a backup modal-multi-account-manager made on its own before changing the config, false for a manual one."""
 
     parts = backup_id.removesuffix(".mcbackup").split("-", 2)
     return len(parts) == 3 and parts[2].startswith("before-")
 
 
 def automatic_backup_limit() -> int | None:
-    """How many automatic backups to keep: ``MODAL_COCKPIT_BACKUP_KEEP`` (a number or ``all``), 20 by default."""
+    """How many automatic backups to keep: ``MODAL_MULTI_ACCOUNT_MANAGER_BACKUP_KEEP`` (a number or ``all``), 20 by default."""
 
-    raw = os.environ.get(BACKUP_KEEP_ENV, "").strip().lower()
+    source, raw = environment_option(BACKUP_KEEP_ENV)
+    raw = raw.strip().lower()
     if not raw:
         return DEFAULT_BACKUP_KEEP
     if raw == "all":
         return None
     if not raw.isdigit() or int(raw) < 1:
-        raise StoreError(tr("{env} must be a positive number or 'all', not {value!r}", env=BACKUP_KEEP_ENV, value=raw))
+        raise StoreError(tr("{env} must be a positive number or 'all', not {value!r}", env=source, value=raw))
     return int(raw)
 
 
@@ -147,6 +149,7 @@ class Store:
         self.backups_dir = root / "backups"
         self.index_path = root / "accounts-index.json"
         self.key_path = root / "encryption.key"
+        # Older releases must acquire the same lock when opening this store.
         self.lock_path = root / "modal-cockpit.lock"
         self.cipher = LocalCipher(self.key_path)
 
@@ -295,7 +298,7 @@ class Store:
         alias = validate_name(alias, label=tr("account name"))
         path = self.account_path(alias)
         if not path.exists():
-            raise StoreError(tr("account {alias!r} not found in modal-cockpit", alias=alias))
+            raise StoreError(tr("account {alias!r} not found in modal-multi-account-manager", alias=alias))
         try:
             plaintext = self.cipher.decrypt(path.read_text(encoding="utf-8"), expected_kind=ACCOUNT_KIND)
             payload = decode_json_value(json.loads(plaintext.decode("utf-8")))
@@ -318,7 +321,7 @@ class Store:
         alias = validate_name(alias, label=tr("account name"))
         index = self.load_index()
         if alias not in index["accounts"]:
-            raise StoreError(tr("account {alias!r} not found in modal-cockpit", alias=alias))
+            raise StoreError(tr("account {alias!r} not found in modal-multi-account-manager", alias=alias))
         del index["accounts"][alias]
         if index.get("current_account") == alias:
             index["current_account"] = None
@@ -328,14 +331,14 @@ class Store:
     def set_current_account(self, alias: str | None) -> None:
         index = self.load_index()
         if alias is not None and alias not in index["accounts"]:
-            raise StoreError(tr("account {alias!r} not found in modal-cockpit", alias=alias))
+            raise StoreError(tr("account {alias!r} not found in modal-multi-account-manager", alias=alias))
         index["current_account"] = alias
         self.save_index(index)
 
     def create_backup(self, config_path: Path, text: str, *, reason: str, automatic: bool = True) -> str:
         """Store an encrypted copy of the config.
 
-        Automatic backups, made before modal-cockpit changes the config, are limited in number: the
+        Automatic backups, made before modal-multi-account-manager changes the config, are limited in number: the
         oldest ones beyond the limit are deleted, because each holds the credentials of its time.
         Manual backups are never deleted automatically.
         """

@@ -17,7 +17,7 @@ from .atomic import ensure_private_dir, write_text_atomic
 from .compare import compare_accounts
 from .crypto import utc_now
 from .doctor import run_doctor
-from .errors import CockpitError, ConfigError, ExternalCommandError, StoreError
+from .errors import AccountManagerError, ConfigError, ExternalCommandError, StoreError
 from .i18n import tr
 from .isolation import (
     AUTH_CONFIG_KEYS,
@@ -62,7 +62,7 @@ class _PreparedProfile:
     section: dict[str, Any] = field(repr=False)
 
 
-class ModalCockpit:
+class ModalMultiAccountManager:
     def __init__(self, store_home: Path, config_path: Path):
         self.store = Store(store_home)
         self.config_path = config_path.resolve()
@@ -199,7 +199,7 @@ class ModalCockpit:
             live = section_without_active(data[profile])
             try:
                 snapshot = self.store.load_account(alias)["section"]
-            except CockpitError:
+            except AccountManagerError:
                 if accept_restored:
                     raise
                 continue
@@ -366,7 +366,7 @@ class ModalCockpit:
         )
 
     @contextmanager
-    def _prepared_view(self, profiles: dict[str, tuple[str, dict[str, Any]]]) -> Iterator[ModalCockpit]:
+    def _prepared_view(self, profiles: dict[str, tuple[str, dict[str, Any]]]) -> Iterator[ModalMultiAccountManager]:
         """Give each preview process only its own profile, without syncing the user's config."""
         with tempfile.TemporaryDirectory(prefix="profile-check-", dir=self.store.root) as directory:
             prepared = {}
@@ -376,7 +376,7 @@ class ModalCockpit:
                 path = Path(directory) / f"profile-{index}.toml"
                 write_text_atomic(path, render_toml(doc), mode=0o600)
                 prepared[alias] = _PreparedProfile(profile, path, section)
-            view = ModalCockpit(self.store.root, next(iter(prepared.values())).config_path)
+            view = ModalMultiAccountManager(self.store.root, next(iter(prepared.values())).config_path)
             view._prepared = prepared
             view.volumes.local_batch_bytes = self.volumes.local_batch_bytes
             view.volumes.local_batch_files = self.volumes.local_batch_files
@@ -399,7 +399,7 @@ class ModalCockpit:
         with self._prepared_view({alias: (profile, section)}) as view:
             try:
                 info = view.modal.token_info(alias)
-            except CockpitError as exc:
+            except AccountManagerError as exc:
                 raise ExternalCommandError(tr("verify: {message}", message=exc), exit_code=1) from exc
         meta = self.store.load_index()["accounts"][alias]
         if not info.workspace_id:
@@ -408,7 +408,7 @@ class ModalCockpit:
             raise ExternalCommandError(
                 tr(
                     "verify: the credentials belong to workspace {current}, but account {alias!r} was {recorded}; if "
-                    "that is intended, accept it with `modal-cockpit capture {alias} --profile {profile}`",
+                    "that is intended, accept it with `modal-multi-account-manager capture {alias} --profile {profile}`",
                     current=info.workspace, alias=alias, recorded=meta.get("workspace"), profile=profile,
                 ), exit_code=1,
             )
@@ -477,7 +477,7 @@ class ModalCockpit:
         alias = validate_name(alias, label=tr("account name"))
         if self._prepared is not None:
             if alias not in self._prepared:
-                raise StoreError(tr("account {alias!r} not found in modal-cockpit", alias=alias))
+                raise StoreError(tr("account {alias!r} not found in modal-multi-account-manager", alias=alias))
             return False
         with self.store.lock():
             account = self.store.load_account(alias)
@@ -548,7 +548,7 @@ class ModalCockpit:
                     continue
                 try:
                     snapshot_account = self.store.load_account(alias)
-                except CockpitError:
+                except AccountManagerError:
                     snapshot_account = None
                 if snapshot_account is not None:
                     if restored_section == self._auth_part(snapshot_account["section"]):
@@ -572,13 +572,13 @@ class ModalCockpit:
         with self.store.lock():
             metadata = self.store.load_index()["accounts"].get(alias)
             if metadata is None:
-                raise StoreError(tr("account {alias!r} not found in modal-cockpit", alias=alias))
+                raise StoreError(tr("account {alias!r} not found in modal-multi-account-manager", alias=alias))
             modal_profile = metadata.get("modal_profile")
             if not isinstance(modal_profile, str):
                 raise StoreError(tr("metadata of account {alias!r} is damaged", alias=alias))
             try:
                 payload_profile = self.store.load_account(alias).get("modal_profile")
-            except CockpitError:
+            except AccountManagerError:
                 if delete_profile:
                     raise
             else:
@@ -686,7 +686,7 @@ class ModalCockpit:
 
         try:
             section = self._prepared[alias].section if self._prepared is not None else self.store.load_account(alias)["section"]
-        except CockpitError:
+        except AccountManagerError:
             section = {}
         return sorted(
             (value for key in AUTH_CONFIG_KEYS if isinstance((value := section.get(key)), str) and len(value) >= 6),
@@ -712,7 +712,7 @@ class ModalCockpit:
         index = self.store.load_index()
         meta = index["accounts"].get(alias)
         if meta is None:
-            raise StoreError(tr("account {alias!r} not found in modal-cockpit", alias=alias))
+            raise StoreError(tr("account {alias!r} not found in modal-multi-account-manager", alias=alias))
         recorded = meta.get("workspace")
         changed = bool(info.workspace_id and meta.get("workspace_id") and meta["workspace_id"] != info.workspace_id)
         if not changed and info.workspace_id:
@@ -749,7 +749,7 @@ class ModalCockpit:
 
     def exec(self, alias: str, command: Sequence[str], *, keep_credential_env: bool = False) -> int:
         if not command:
-            raise CockpitError(tr("exec requires a command after the account name"))
+            raise AccountManagerError(tr("exec requires a command after the account name"))
         self.ensure_profile_present(alias)
         env = self.build_exec_environment(alias, keep_credential_env=keep_credential_env)
         try:

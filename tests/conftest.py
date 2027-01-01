@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from modal_cockpit import i18n
-from modal_cockpit.core import ModalCockpit
+from modal_multi_account_manager import i18n
+from modal_multi_account_manager.core import ModalMultiAccountManager
 
 
 @pytest.fixture(autouse=True)
@@ -23,18 +23,18 @@ def default_language(monkeypatch):
 
 
 @pytest.fixture
-def cockpit(tmp_path: Path) -> ModalCockpit:
-    return ModalCockpit(store_home=tmp_path / "store", config_path=tmp_path / ".modal.toml")
+def manager(tmp_path: Path) -> ModalMultiAccountManager:
+    return ModalMultiAccountManager(store_home=tmp_path / "store", config_path=tmp_path / ".modal.toml")
 
 
 class FakeModal:
-    """The fake ``modal`` package from ``tests/fake_modal``, wired in as the SDK that modal-cockpit drives."""
+    """The fake ``modal`` package from ``tests/fake_modal``, wired in as the SDK that modal-multi-account-manager drives."""
 
     def __init__(self, tmp_path: Path, monkeypatch):
         self.state_path = tmp_path / "fake-modal-state.json"
         self.log_path = tmp_path / "fake-modal-log.jsonl"
         package = str(Path(__file__).parent / "fake_modal")
-        monkeypatch.setenv("MODAL_COCKPIT_MODAL_PYTHON", sys.executable)
+        monkeypatch.setenv("MODAL_MULTI_ACCOUNT_MANAGER_MODAL_PYTHON", sys.executable)
         monkeypatch.setenv("PYTHONPATH", package + os.pathsep + os.environ.get("PYTHONPATH", ""))
         monkeypatch.setenv("FAKE_MODAL_STATE", str(self.state_path))
         monkeypatch.setenv("FAKE_MODAL_LOG", str(self.log_path))

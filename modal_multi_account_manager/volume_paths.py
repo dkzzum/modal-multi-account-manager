@@ -6,27 +6,27 @@ from collections.abc import Sequence
 from fnmatch import fnmatchcase
 from itertools import chain
 
-from .errors import CockpitError
+from .errors import AccountManagerError
 from .i18n import tr
 from .modal_sdk import Inventory
 
 
 def validate_path(path: str) -> str:
     if not path or path.startswith("/") or "\x00" in path:
-        raise CockpitError(tr("unsafe path in Modal volume: {path!r}", path=path))
+        raise AccountManagerError(tr("unsafe path in Modal volume: {path!r}", path=path))
     if any(part in ("", ".", "..") for part in path.split("/")):
-        raise CockpitError(tr("unsafe or non-canonical path in Modal volume: {path!r}", path=path))
+        raise AccountManagerError(tr("unsafe or non-canonical path in Modal volume: {path!r}", path=path))
     try:
         path.encode("utf-8")
     except UnicodeEncodeError as exc:
-        raise CockpitError(tr("unsafe path in Modal volume: {path!r}", path=path)) from exc
+        raise AccountManagerError(tr("unsafe path in Modal volume: {path!r}", path=path)) from exc
     return path
 
 
 def validate_inventory(volume: str, inventory: Inventory) -> None:
     for path, kind in inventory.other.items():
         validate_path(path)
-        raise CockpitError(
+        raise AccountManagerError(
             tr(
                 "volume {volume!r} has an unsupported entry {path!r} of type {entry_type!r}; only regular "
                 "files and directories are transferred",
@@ -66,7 +66,7 @@ class PathSelection:
         files = {path: item for path, item in inventory.files.items() if self.matches(path)}
         directories = {path for path in inventory.directories if self.matches(path)}
         if not files and not directories:
-            raise CockpitError(tr("no paths match the filters in volume {volume!r}", volume=volume))
+            raise AccountManagerError(tr("no paths match the filters in volume {volume!r}", volume=volume))
         for path in chain(files, tuple(directories)):
             parent = path.rpartition("/")[0]
             while parent:

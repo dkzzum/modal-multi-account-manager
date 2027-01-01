@@ -1,6 +1,6 @@
 """Volume operations through the Modal Python SDK.
 
-modal-cockpit starts this file with the Python interpreter of the installed Modal CLI, in an
+modal-multi-account-manager starts this file with the Python interpreter of the installed Modal CLI, in an
 environment pinned to one account. Only the standard library and ``modal`` may be imported here.
 
 Protocol: one JSON request per line on stdin, JSON lines on the original stdout. Lines of type

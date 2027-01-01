@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import __version__
-from .errors import CockpitError, StoreError
+from .errors import AccountManagerError, StoreError
 from .i18n import tr
 from .isolation import CREDENTIAL_ENV_VARS, RUNTIME_ENV_VARS, TRANSPORT_ENV_VARS
 from .modal_cli import MINIMUM_VERSION, ModalCli
@@ -19,13 +19,13 @@ from .store import automatic_backup_limit, is_automatic_backup
 from .toml_config import active_profiles
 
 if TYPE_CHECKING:
-    from .core import ModalCockpit
+    from .core import ModalMultiAccountManager
 
 EXPIRY_WARNING_DAYS = 7
 
 
 def installed_version(executable: str) -> str | None:
-    """Version reported by a modal-cockpit executable, or None when it cannot be asked."""
+    """Version reported by a modal-multi-account-manager executable, or None when it cannot be asked."""
 
     try:
         completed = subprocess.run([executable, "--version"], capture_output=True, text=True, timeout=10, check=False)
@@ -35,7 +35,7 @@ def installed_version(executable: str) -> str | None:
     return match.group(1) if match and completed.returncode == 0 else None
 
 
-def run_doctor(cockpit: ModalCockpit, *, fix_permissions: bool = False, online: bool = False) -> list[dict[str, str]]:
+def run_doctor(manager: ModalMultiAccountManager, *, fix_permissions: bool = False, online: bool = False) -> list[dict[str, str]]:
     checks: list[dict[str, str]] = []
 
     def add(level: str, name: str, message: str) -> None:
@@ -43,8 +43,8 @@ def run_doctor(cockpit: ModalCockpit, *, fix_permissions: bool = False, online: 
 
     def check_online(alias: str, profile: str) -> None:
         try:
-            result = cockpit.check_account_online(alias)
-        except CockpitError as exc:
+            result = manager.check_account_online(alias)
+        except AccountManagerError as exc:
             add("error", f"account-online:{alias}", str(exc))
             return
         if result["workspace_changed"]:
@@ -53,7 +53,7 @@ def run_doctor(cockpit: ModalCockpit, *, fix_permissions: bool = False, online: 
                 f"account-online:{alias}",
                 tr(
                     "the credentials now belong to workspace {current}, but this account was {recorded}; if that "
-                    "is intended, accept it with `modal-cockpit capture {alias} --profile {profile}`",
+                    "is intended, accept it with `modal-multi-account-manager capture {alias} --profile {profile}`",
                     current=result["workspace"],
                     recorded=result["recorded_workspace"],
                     alias=alias,
@@ -68,7 +68,7 @@ def run_doctor(cockpit: ModalCockpit, *, fix_permissions: bool = False, online: 
     def check_expiry(alias: str) -> None:
         """Warn about a token that expires soon, from what the last online check recorded for this token."""
 
-        meta = cockpit.store.load_index()["accounts"].get(alias, {})
+        meta = manager.store.load_index()["accounts"].get(alias, {})
         recorded = meta.get("token_expires_at")
         if not recorded or meta.get("checked_token_id_sha256") != meta.get("token_id_sha256"):
             return
@@ -78,10 +78,10 @@ def run_doctor(cockpit: ModalCockpit, *, fix_permissions: bool = False, online: 
             return
         days = (expires - datetime.now(UTC)).total_seconds() / 86400
         if days < 0:
-            message = tr("the token expired on {date}; get a new one with `modal-cockpit login {alias}`", date=expires.date(), alias=alias)
+            message = tr("the token expired on {date}; get a new one with `modal-multi-account-manager login {alias}`", date=expires.date(), alias=alias)
         elif days < EXPIRY_WARNING_DAYS:
             message = tr(
-                "the token expires on {date}, in {days:.0f} days; get a new one with `modal-cockpit login {alias}`",
+                "the token expires on {date}, in {days:.0f} days; get a new one with `modal-multi-account-manager login {alias}`",
                 date=expires.date(),
                 days=days,
                 alias=alias,
@@ -90,27 +90,27 @@ def run_doctor(cockpit: ModalCockpit, *, fix_permissions: bool = False, online: 
             return
         add("warn", f"token-expiry:{alias}", message)
 
-    installed = shutil.which("modal-cockpit")
+    installed = shutil.which("modal-multi-account-manager")
     if installed is None:
         add(
             "ok",
             "command",
             tr(
-                "modal-cockpit {version} is not on PATH: scripts and agents that call it by name will not find it; "
-                "install it with `uv tool install git+https://github.com/dkzzum/modal-cockpit`",
+                "modal-multi-account-manager {version} is not on PATH: scripts and agents that call it by name will not find it; "
+                "install it with `uv tool install git+https://github.com/dkzzum/modal-multi-account-manager`",
                 version=__version__,
             ),
         )
     else:
         other = installed_version(installed)
         if other in (None, __version__):
-            add("ok", "command", tr("modal-cockpit {version} is on PATH: {path}", version=__version__, path=installed))
+            add("ok", "command", tr("modal-multi-account-manager {version} is on PATH: {path}", version=__version__, path=installed))
         else:
             add(
                 "warn",
                 "command",
                 tr(
-                    "the modal-cockpit on PATH ({path}) is version {other}, but this one is {version}; scripts and "
+                    "the modal-multi-account-manager on PATH ({path}) is version {other}, but this one is {version}; scripts and "
                     "agents will run the other one",
                     path=installed,
                     other=other,
@@ -141,21 +141,21 @@ def run_doctor(cockpit: ModalCockpit, *, fix_permissions: bool = False, online: 
 
     if modal_path:
         try:
-            add("ok", "modal-sdk", tr("Python of the Modal CLI, used for transfer and compare: {python}", python=cockpit.sdk.python()))
+            add("ok", "modal-sdk", tr("Python of the Modal CLI, used for transfer and compare: {python}", python=manager.sdk.python()))
         except Exception as exc:  # noqa: BLE001
             add("warn", "modal-sdk", str(exc))
 
     try:
-        cfg = cockpit._load_config()
+        cfg = manager._load_config()
         if cfg.exists:
             add("ok", "config-readable", tr(
                 "Modal config is readable: {config_path}",
-                config_path=cockpit.config_path,
+                config_path=manager.config_path,
             ))
         else:
             add("warn", "config-missing", tr(
                 "Modal config is missing: {config_path}",
-                config_path=cockpit.config_path,
+                config_path=manager.config_path,
             ))
         actives = active_profiles(cfg.data)
         if len(actives) == 1:
@@ -173,11 +173,11 @@ def run_doctor(cockpit: ModalCockpit, *, fix_permissions: bool = False, online: 
         add("error", "config-readable", str(exc))
         cfg = None  # type: ignore[assignment]
 
-    if cockpit.config_path.exists() and os.name == "posix":
-        mode = stat.S_IMODE(cockpit.config_path.stat().st_mode)
+    if manager.config_path.exists() and os.name == "posix":
+        mode = stat.S_IMODE(manager.config_path.stat().st_mode)
         if mode & 0o077:
             if fix_permissions:
-                os.chmod(cockpit.config_path, 0o600)
+                os.chmod(manager.config_path, 0o600)
                 add("ok", "config-permissions", tr("Modal config permissions fixed to 0600"))
             else:
                 add("warn", "config-permissions", tr(
@@ -188,12 +188,12 @@ def run_doctor(cockpit: ModalCockpit, *, fix_permissions: bool = False, online: 
             add("ok", "config-permissions", tr("Modal config permissions are private"))
 
     try:
-        cockpit.store.ensure_layout()
-        index = cockpit.store.load_index()
+        manager.store.ensure_layout()
+        index = manager.store.load_index()
         add("ok", "store-index", tr("accounts in the registry: {count}", count=len(index['accounts'])))
         for alias in sorted(index["accounts"]):
             try:
-                account = cockpit.store.load_account(alias)
+                account = manager.store.load_account(alias)
                 profile = account["modal_profile"]
                 if cfg is not None and cfg.exists and profile not in cfg.data:
                     add("warn", f"account:{alias}", tr(
@@ -215,7 +215,7 @@ def run_doctor(cockpit: ModalCockpit, *, fix_permissions: bool = False, online: 
         add("error", "store-index", str(exc))
 
     try:
-        config_leftovers = sorted(cockpit.config_path.parent.glob(f".{cockpit.config_path.name}.*.tmp"))
+        config_leftovers = sorted(manager.config_path.parent.glob(f".{manager.config_path.name}.*.tmp"))
     except OSError:
         config_leftovers = []
     if config_leftovers:
@@ -230,7 +230,7 @@ def run_doctor(cockpit: ModalCockpit, *, fix_permissions: bool = False, online: 
             ),
         )
     try:
-        backups = [path.name for path in cockpit.store.backups_dir.glob("*.mcbackup")]
+        backups = [path.name for path in manager.store.backups_dir.glob("*.mcbackup")]
     except OSError:
         backups = []
     if backups:
@@ -243,7 +243,7 @@ def run_doctor(cockpit: ModalCockpit, *, fix_permissions: bool = False, online: 
                 tr(
                     "encrypted backups: {automatic} automatic (the newest {limit} are kept), {manual} manual (never "
                     "deleted automatically); each holds the credentials of its time, remove extra ones with "
-                    "`modal-cockpit backups --prune --keep N`",
+                    "`modal-multi-account-manager backups --prune --keep N`",
                     automatic=automatic,
                     limit=tr("all") if limit is None else limit,
                     manual=len(backups) - automatic,
@@ -253,7 +253,7 @@ def run_doctor(cockpit: ModalCockpit, *, fix_permissions: bool = False, online: 
             add("error", "backups", str(exc))
 
     try:
-        state_count = sum(1 for _ in (cockpit.store.root / "transfers").glob("*.mctransfer"))
+        state_count = sum(1 for _ in (manager.store.root / "transfers").glob("*.mctransfer"))
     except OSError:
         state_count = 0
     if state_count:
@@ -264,19 +264,19 @@ def run_doctor(cockpit: ModalCockpit, *, fix_permissions: bool = False, online: 
                 "transfer states: {count}; they record which files were copied so that a transfer can continue, "
                 "and can be deleted from {directory} once a migration is finished",
                 count=state_count,
-                directory=cockpit.store.root / "transfers",
+                directory=manager.store.root / "transfers",
             ),
         )
 
-    tmp_dir = cockpit.store.root / "tmp"
-    if tmp_dir.exists() or any(cockpit.store.root.glob("profile-check-*")):
+    tmp_dir = manager.store.root / "tmp"
+    if tmp_dir.exists() or any(manager.store.root.glob("profile-check-*")):
         try:
             stale = sorted(
                 path.name
                 for pattern in ("volume-transfer-*", "volume-verify-*", "login-*")
                 for path in tmp_dir.glob(pattern)
             )
-            stale.extend(path.name for path in cockpit.store.root.glob("profile-check-*"))
+            stale.extend(path.name for path in manager.store.root.glob("profile-check-*"))
         except OSError as exc:
             add("warn", "temporary-files", tr("could not check temporary directories: {exc}", exc=exc))
         else:

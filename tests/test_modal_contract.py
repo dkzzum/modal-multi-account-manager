@@ -1,11 +1,11 @@
 """Contract with the real Modal CLI, checked offline.
 
 These tests run the installed ``modal`` binary against a temporary config file and never contact
-Modal. They fail when a Modal release changes something modal-cockpit relies on: the config file
+Modal. They fail when a Modal release changes something modal-multi-account-manager relies on: the config file
 format, the meaning of ``active``, the environment variables that select or override an account,
 or the commands and flags used for volume transfer and login.
 
-They are skipped when ``modal`` is not installed, unless ``MODAL_COCKPIT_REQUIRE_MODAL=1``.
+They are skipped when ``modal`` is not installed, unless ``MODAL_MULTI_ACCOUNT_MANAGER_REQUIRE_MODAL=1``.
 """
 
 from __future__ import annotations
@@ -18,14 +18,14 @@ from pathlib import Path
 
 import pytest
 
-from modal_cockpit.core import ModalCockpit
-from modal_cockpit.isolation import (
+from modal_multi_account_manager.core import ModalMultiAccountManager
+from modal_multi_account_manager.isolation import (
     CREDENTIAL_ENV_VARS,
     ISOLATION_ENV_VARS,
     TRANSPORT_ENV_VARS,
 )
-from modal_cockpit.modal_cli import MINIMUM_VERSION, ModalCli
-from modal_cockpit.modal_sdk import SCRIPTS
+from modal_multi_account_manager.modal_cli import MINIMUM_VERSION, ModalCli
+from modal_multi_account_manager.modal_sdk import SCRIPTS
 
 from .conftest import read_toml
 
@@ -63,8 +63,8 @@ ACCOUNT_NEUTRAL_SETTINGS = {
 @pytest.fixture(autouse=True)
 def real_modal(monkeypatch, tmp_path: Path) -> str:
     if MODAL is None:
-        if os.environ.get("MODAL_COCKPIT_REQUIRE_MODAL") == "1":
-            pytest.fail("MODAL_COCKPIT_REQUIRE_MODAL=1 but the modal CLI is not installed")
+        if os.environ.get("MODAL_MULTI_ACCOUNT_MANAGER_REQUIRE_MODAL") == "1":
+            pytest.fail("MODAL_MULTI_ACCOUNT_MANAGER_REQUIRE_MODAL=1 but the modal CLI is not installed")
         pytest.skip("the modal CLI is not installed")
     for name in (*CREDENTIAL_ENV_VARS, *ISOLATION_ENV_VARS, "MODAL_PROFILE"):
         monkeypatch.delenv(name, raising=False)
@@ -111,41 +111,41 @@ def test_version_output_is_parsed():
     assert version is not None and version >= MINIMUM_VERSION
 
 
-def test_config_written_by_modal_is_captured(cockpit: ModalCockpit):
+def test_config_written_by_modal_is_captured(manager: ModalMultiAccountManager):
     modal_sets_token("alpha", ALPHA, activate=True)
     modal_sets_token("beta", BETA, activate=False)
 
-    assert read_toml(cockpit.config_path) == {
+    assert read_toml(manager.config_path) == {
         "alpha": {"token_id": ALPHA[0], "token_secret": ALPHA[1], "active": True},
         "beta": {"token_id": BETA[0], "token_secret": BETA[1]},
     }
-    cockpit.capture("alpha", profile="alpha")
-    cockpit.capture("beta", profile="beta")
-    assert cockpit.current_status()["active_profile"] == "alpha" == modal("profile", "current").strip()
-    assert cockpit.store.load_account("beta")["section"] == {"token_id": BETA[0], "token_secret": BETA[1]}
+    manager.capture("alpha", profile="alpha")
+    manager.capture("beta", profile="beta")
+    assert manager.current_status()["active_profile"] == "alpha" == modal("profile", "current").strip()
+    assert manager.store.load_account("beta")["section"] == {"token_id": BETA[0], "token_secret": BETA[1]}
 
 
-def test_modal_follows_a_cockpit_switch_and_cockpit_follows_modal(cockpit: ModalCockpit):
-    cockpit.add_token_account("alpha", profile=None, token_id=ALPHA[0], token_secret=ALPHA[1], activate=True)
-    cockpit.add_token_account("beta", profile=None, token_id=BETA[0], token_secret=BETA[1])
+def test_modal_follows_a_manager_switch_and_manager_follows_modal(manager: ModalMultiAccountManager):
+    manager.add_token_account("alpha", profile=None, token_id=ALPHA[0], token_secret=ALPHA[1], activate=True)
+    manager.add_token_account("beta", profile=None, token_id=BETA[0], token_secret=BETA[1])
     assert modal("profile", "current").strip() == "alpha"
     assert modal_settings()["token_id"] == ALPHA[0]
 
-    cockpit.switch("beta")
+    manager.switch("beta")
     assert modal("profile", "current").strip() == "beta"
     assert modal_settings()["token_id"] == BETA[0]
 
     modal("profile", "activate", "alpha")
-    assert cockpit.current_status()["active_profile"] == "alpha"
-    assert cockpit.switch("alpha").changed is False
-    checks = {check["name"]: check for check in cockpit.doctor()}
+    assert manager.current_status()["active_profile"] == "alpha"
+    assert manager.switch("alpha").changed is False
+    checks = {check["name"]: check for check in manager.doctor()}
     assert checks["active-profile"] == {"level": "ok", "name": "active-profile", "message": "active profile: alpha"}
     assert checks["modal-sdk"]["level"] == "ok"
 
 
-def test_exec_environment_pins_the_account_against_inherited_overrides(cockpit: ModalCockpit, monkeypatch):
-    cockpit.add_token_account("alpha", profile=None, token_id=ALPHA[0], token_secret=ALPHA[1], activate=True)
-    cockpit.add_token_account("beta", profile=None, token_id=BETA[0], token_secret=BETA[1])
+def test_exec_environment_pins_the_account_against_inherited_overrides(manager: ModalMultiAccountManager, monkeypatch):
+    manager.add_token_account("alpha", profile=None, token_id=ALPHA[0], token_secret=ALPHA[1], activate=True)
+    manager.add_token_account("beta", profile=None, token_id=BETA[0], token_secret=BETA[1])
     defaults = modal_settings()
 
     hostile = {
@@ -165,14 +165,14 @@ def test_exec_environment_pins_the_account_against_inherited_overrides(cockpit: 
     unprotected = modal_settings()
     assert unprotected["token_id"] == "ak-hostile" and unprotected["server_url"] == "https://hostile.example"
 
-    pinned = modal_settings(env=cockpit.build_exec_environment("alpha"))
+    pinned = modal_settings(env=manager.build_exec_environment("alpha"))
     assert pinned["token_id"] == ALPHA[0]
     assert pinned["server_url"] == defaults["server_url"]
     assert pinned["environment"] is None
     for key in ("access_token", "oidc_token_file", "oidc_trust_id", "extra_ca_cert_file", "extra_ca_cert_dir"):
         assert pinned.get(key) == defaults.get(key)
 
-    assert modal_settings(env=cockpit.build_exec_environment("beta"))["token_id"] == BETA[0]
+    assert modal_settings(env=manager.build_exec_environment("beta"))["token_id"] == BETA[0]
 
 
 def test_every_modal_setting_is_classified():
@@ -185,7 +185,7 @@ def test_every_modal_setting_is_classified():
     assert {"environment", "server_url"} <= settings & transport
     unknown = settings - credentials - transport - ACCOUNT_NEUTRAL_SETTINGS
     assert unknown == set(), (
-        "Modal has settings modal-cockpit does not know. Decide for each whether `exec` must strip its "
+        "Modal has settings modal-multi-account-manager does not know. Decide for each whether `exec` must strip its "
         "MODAL_* variable (isolation.py) or whether it is account-neutral (this test)."
     )
 
@@ -200,7 +200,7 @@ def test_every_modal_setting_is_classified():
         (("environment", "list"), ("--json",)),
     ],
 )
-def test_commands_and_flags_used_by_modal_cockpit_exist(command, expected):
+def test_commands_and_flags_used_by_modal_multi_account_manager_exist(command, expected):
     usage = modal(*command, "--help")
     assert [flag for flag in expected if flag not in usage] == []
 
@@ -234,8 +234,8 @@ print(json.dumps({
 """
 
 
-def test_sdk_has_everything_the_volume_helpers_call(cockpit: ModalCockpit):
-    python = cockpit.sdk.python()
+def test_sdk_has_everything_the_volume_helpers_call(manager: ModalMultiAccountManager):
+    python = manager.sdk.python()
     completed = subprocess.run([python, "-c", SDK_SURFACE], capture_output=True, text=True, timeout=120, check=False)
     assert completed.returncode == 0, completed.stderr[-2000:]
     surface = json.loads(completed.stdout.strip().splitlines()[-1])
@@ -256,19 +256,19 @@ def test_sdk_has_everything_the_volume_helpers_call(cockpit: ModalCockpit):
     assert surface["commit"] and surface["from_dict"] and surface["enable_output"] and surface["is_local"] is True
 
 
-def test_helper_answers_under_the_interpreter_of_the_modal_cli(cockpit: ModalCockpit):
-    cockpit.add_token_account("alpha", profile=None, token_id=ALPHA[0], token_secret=ALPHA[1], activate=True)
+def test_helper_answers_under_the_interpreter_of_the_modal_cli(manager: ModalMultiAccountManager):
+    manager.add_token_account("alpha", profile=None, token_id=ALPHA[0], token_secret=ALPHA[1], activate=True)
 
-    info = cockpit.sdk.info("alpha")
+    info = manager.sdk.info("alpha")
 
     assert info["protocol"] == 1
     assert ModalCli.read_version(MODAL) == tuple(int(part) for part in info["modal_version"].split(".")[:3])
-    with cockpit.sdk.session():
-        assert cockpit.sdk.info("alpha") == info
-        assert cockpit.sdk.info("alpha") == info
+    with manager.sdk.session():
+        assert manager.sdk.info("alpha") == info
+        assert manager.sdk.info("alpha") == info
 
 
-def test_remote_copy_function_is_accepted_by_the_sdk(cockpit: ModalCockpit):
+def test_remote_copy_function_is_accepted_by_the_sdk(manager: ModalMultiAccountManager):
     """The container side of remote_copy.py: importing it must define the app and its function."""
 
     code = (
@@ -276,7 +276,7 @@ def test_remote_copy_function_is_accepted_by_the_sdk(cockpit: ModalCockpit):
         "function = module['copy_files']; print(type(function).__name__, hasattr(function, 'remote_gen'))"
     )
     completed = subprocess.run(
-        [cockpit.sdk.python(), "-c", code, str(SCRIPTS / "remote_copy.py")],
+        [manager.sdk.python(), "-c", code, str(SCRIPTS / "remote_copy.py")],
         capture_output=True,
         text=True,
         timeout=120,

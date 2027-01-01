@@ -3,15 +3,15 @@ requires = ["setuptools==84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "modal-cockpit"
+name = "modal-multi-account-manager"
 version = "0.7.0"
-description = "Safe multi-account switcher and volume transfer tool for Modal CLI profiles"
+description = "Manage Modal CLI accounts, run commands per account, and copy volumes between accounts"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "PolyForm-Noncommercial-1.0.0"
 license-files = ["LICENSE"]
 authors = [
-    {name = "modal-cockpit contributors"},
+    {name = "Modal Multi-Account Manager contributors"},
 ]
 keywords = ["modal", "cli", "accounts", "credentials", "secrets-management"]
 classifiers = [
@@ -39,20 +39,20 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/dkzzum/modal-cockpit"
-Repository = "https://github.com/dkzzum/modal-cockpit"
-Issues = "https://github.com/dkzzum/modal-cockpit/issues"
+Homepage = "https://github.com/dkzzum/modal-multi-account-manager"
+Repository = "https://github.com/dkzzum/modal-multi-account-manager"
+Issues = "https://github.com/dkzzum/modal-multi-account-manager/issues"
 
 [project.scripts]
-modal-cockpit = "modal_cockpit.cli:main"
+modal-multi-account-manager = "modal_multi_account_manager.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["modal_cockpit*"]
+include = ["modal_multi_account_manager*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
 markers = [
     "contract: offline checks against the installed Modal CLI (skipped when modal is not installed)",
-    "live: end-to-end checks on real Modal accounts (need MODAL_COCKPIT_LIVE_SOURCE and MODAL_COCKPIT_LIVE_DEST)",
+    "live: end-to-end checks on real Modal accounts (need MODAL_MULTI_ACCOUNT_MANAGER_LIVE_SOURCE and MODAL_MULTI_ACCOUNT_MANAGER_LIVE_DEST)",
 ]

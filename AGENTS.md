@@ -1,20 +1,20 @@
-# Agent instructions: use Modal through modal-cockpit
+# Agent instructions for Modal Multi-Account Manager
 
 These instructions are for coding agents working on behalf of a user who manages
-multiple Modal accounts with `modal-cockpit`. Copy this file into the root of any
+multiple Modal accounts with `modal-multi-account-manager`. Copy this file into the root of any
 repository where an agent should use Modal, or merge the relevant sections into
 that repository's existing `AGENTS.md`.
 
 ## Core rule
 
-For every account-bound Modal CLI operation, prefer `modal-cockpit exec` over
+For every account-bound Modal CLI operation, prefer `modal-multi-account-manager exec` over
 running bare `modal`:
 
 ```bash
-modal-cockpit exec ACCOUNT -- modal app list
+modal-multi-account-manager exec ACCOUNT -- modal app list
 ```
 
-`modal-cockpit exec` pins the correct Modal profile and config path for that one
+`modal-multi-account-manager exec` pins the correct Modal profile and config path for that one
 subprocess. This avoids accidental use of the wrong account when several agents,
 terminals or jobs are active at the same time.
 
@@ -27,24 +27,24 @@ directly because it does not depend on the selected account.
 Before choosing an account, inspect the managed account list:
 
 ```bash
-modal-cockpit list --json
-modal-cockpit current --json
-modal-cockpit doctor --strict --json
+modal-multi-account-manager list --json
+modal-multi-account-manager current --json
+modal-multi-account-manager doctor --strict --json
 ```
 
-`modal-cockpit doctor --online --strict --json` also asks Modal whether each account's
+`modal-multi-account-manager doctor --online --strict --json` also asks Modal whether each account's
 credentials are accepted and still belong to the workspace recorded for that account.
 Run it before a migration, or when a command fails with an authentication error.
 
-Use the exact account alias from `modal-cockpit list`; do not guess aliases. If
+Use the exact account alias from `modal-multi-account-manager list`; do not guess aliases. If
 no suitable managed account exists, stop and ask the user which account to use or
 ask them to configure one. Do not create, capture or login an account on your own
 initiative.
 
-If `modal-cockpit` is not on `PATH`, do not assume that bare `modal` is an
+If `modal-multi-account-manager` is not on `PATH`, do not assume that bare `modal` is an
 acceptable fallback. Ask the user how it is installed, or use the installation
 method they approve. In a source checkout it may be available as
-`.venv/bin/modal-cockpit` or as `python -m modal_cockpit` with the checkout on
+`.venv/bin/modal-multi-account-manager` or as `python -m modal_multi_account_manager` with the checkout on
 `PYTHONPATH`.
 
 ## Command pattern
@@ -52,17 +52,17 @@ method they approve. In a source checkout it may be available as
 Examples:
 
 ```bash
-modal-cockpit exec ACCOUNT -- modal app list
-modal-cockpit exec ACCOUNT -- modal volume list
-modal-cockpit exec ACCOUNT -- modal deploy path/to/app.py
-modal-cockpit exec ACCOUNT -- modal run path/to/job.py
+modal-multi-account-manager exec ACCOUNT -- modal app list
+modal-multi-account-manager exec ACCOUNT -- modal volume list
+modal-multi-account-manager exec ACCOUNT -- modal deploy path/to/app.py
+modal-multi-account-manager exec ACCOUNT -- modal run path/to/job.py
 ```
 
 For shell pipelines or redirection, use an explicit shell inside `exec` and be
 careful with quoting:
 
 ```bash
-modal-cockpit exec ACCOUNT -- sh -c 'modal app list | head'
+modal-multi-account-manager exec ACCOUNT -- sh -c 'modal app list | head'
 ```
 
 Prefer several short `exec` commands over changing global account state. This is
@@ -74,7 +74,7 @@ parallel.
 Never print, copy, commit or paste Modal tokens. Treat strings matching `ak-*`
 and `as-*` as secrets and redact them from logs and bug reports.
 
-Do not manually edit `~/.modal.toml` or files under `~/.modal-cockpit`.
+Do not manually edit `~/.modal.toml` or files in the local account store.
 
 Do not set credential overrides yourself:
 
@@ -83,7 +83,7 @@ Do not set credential overrides yourself:
 - `MODAL_ACCESS_TOKEN`, `MODAL_OIDC_TOKEN_FILE`, `MODAL_OIDC_TRUST_ID`
 - Modal OAuth token environment variables
 
-Do not pass `--keep-env` to `modal-cockpit exec` unless the user explicitly asks
+Do not pass `--keep-env` to `modal-multi-account-manager exec` unless the user explicitly asks
 for it. The default behavior intentionally strips credential overrides plus
 transport overrides (`MODAL_ENVIRONMENT`, `MODAL_SERVER_URL`, `MODAL_STREAMS_URL`,
 `MODAL_OVERRIDE_HEADERS`, `MODAL_DISABLE_API_PROXY`, `MODAL_IS_REMOTE`,
@@ -92,39 +92,39 @@ container runtime variables (`MODAL_TASK_ID`, `MODAL_SYNC_ENTRYPOINT` and simila
 and terminal-forcing variables that can corrupt machine-readable output. Use explicit
 Modal command options or profile settings instead of relying on inherited values.
 Do not use a login shell such as `sh -lc` inside `exec`; shell startup files can
-reintroduce the overrides that modal-cockpit just removed.
+reintroduce the overrides that modal-multi-account-manager just removed.
 
 Do not set `MODAL_PROFILE` or `MODAL_CONFIG_PATH` manually for normal Modal
-operations; `modal-cockpit exec` sets the correct values for the subprocess.
+operations; `modal-multi-account-manager exec` sets the correct values for the subprocess.
 
 ## Global switching
 
 Avoid global switching. Use per-command isolation instead:
 
 ```bash
-modal-cockpit exec ACCOUNT -- modal app list
+modal-multi-account-manager exec ACCOUNT -- modal app list
 ```
 
-Use `modal-cockpit switch ACCOUNT` only when the user explicitly asks to change
+Use `modal-multi-account-manager switch ACCOUNT` only when the user explicitly asks to change
 the persistent active account. If a task genuinely requires a temporary global
 switch, first record the current account, perform the minimum necessary work,
 restore the original account in a finally-style cleanup step, and verify with
-`modal-cockpit current --json`.
+`modal-multi-account-manager current --json`.
 
 Never use global switching as a convenience substitute for `exec` in automated
 agent workflows.
 
 ## Volume transfer safety
 
-`modal-cockpit transfer` copies Modal Volume data between accounts. It can be slow,
+`modal-multi-account-manager transfer` copies Modal Volume data between accounts. It can be slow,
 it can cost money, and with `--force` it overwrites destination files. Treat it as a
 production data migration, not as a routine test command.
 
 Look before you copy. These commands read both accounts and change nothing:
 
 ```bash
-modal-cockpit compare SOURCE DESTINATION --json
-modal-cockpit transfer SOURCE DESTINATION VOLUME --dry-run --json
+modal-multi-account-manager compare SOURCE DESTINATION --json
+modal-multi-account-manager transfer SOURCE DESTINATION VOLUME --dry-run --json
 ```
 
 For a partial transfer keep the same quoted `--include` and `--exclude`
@@ -150,8 +150,8 @@ user request or confirmation:
 Default to verification:
 
 ```bash
-modal-cockpit transfer SOURCE DESTINATION VOLUME --verify --yes
-modal-cockpit transfer SOURCE DESTINATION VOLUME_A VOLUME_B --verify --yes
+modal-multi-account-manager transfer SOURCE DESTINATION VOLUME --verify --yes
+modal-multi-account-manager transfer SOURCE DESTINATION VOLUME_A VOLUME_B --verify --yes
 ```
 
 Use `--all-volumes` only when the user explicitly asks to copy every volume.
@@ -162,12 +162,12 @@ destination account. Never choose it on your own to make a transfer faster.
 
 Do not use `--force` or `--no-resume` unless the user explicitly authorizes
 overwriting or merging destination files in the current conversation. If a transfer
-stops because the destination has data that modal-cockpit did not copy, do not retry
+stops because the destination has data that modal-multi-account-manager did not copy, do not retry
 with `--force` on your own; report it and ask what to do.
 
 After an interruption, retry the same command. An uncertain write is checked
 against its recorded content. If the check reports a conflict, stop and ask the
-user. Keep the destination and the files in `~/.modal-cockpit/transfers`.
+user. Keep the destination and the files in the account store's `transfers/` directory.
 
 A transfer copies, it does not mirror or delete:
 
@@ -193,13 +193,13 @@ time, including any prefetched data. `--workers 1` disables prefetch. If that
 does not fit, ask where temporary staging should live:
 
 ```bash
-modal-cockpit transfer SOURCE DESTINATION VOLUME \
+modal-multi-account-manager transfer SOURCE DESTINATION VOLUME \
   --staging-dir /path/to/large/disk \
   --verify \
   --yes
 ```
 
-Volumes are not the whole account. After a transfer, `modal-cockpit compare SOURCE
+Volumes are not the whole account. After a transfer, `modal-multi-account-manager compare SOURCE
 DESTINATION` shows the secrets, deployed apps and environments the destination still
 lacks. Secret values cannot be read from Modal: ask the user for them, never guess.
 
@@ -210,16 +210,16 @@ the interactive setup command themselves. Do not ask the user to paste token
 values into chat. Suitable user-side commands are:
 
 ```bash
-modal-cockpit login ACCOUNT --activate
-modal-cockpit add ACCOUNT
-modal-cockpit capture ACCOUNT
+modal-multi-account-manager login ACCOUNT --activate
+modal-multi-account-manager add ACCOUNT
+modal-multi-account-manager capture ACCOUNT
 ```
 
 After setup, verify state without printing secrets:
 
 ```bash
-modal-cockpit list
-modal-cockpit doctor --strict
+modal-multi-account-manager list
+modal-multi-account-manager doctor --strict
 ```
 
 ## Health checks and troubleshooting
@@ -227,9 +227,9 @@ modal-cockpit doctor --strict
 When Modal behavior looks wrong, check the account selection before retrying:
 
 ```bash
-modal-cockpit current --json
-modal-cockpit list --json
-modal-cockpit doctor --strict
+modal-multi-account-manager current --json
+modal-multi-account-manager list --json
+modal-multi-account-manager doctor --strict
 ```
 
 If a command fails, do not retry repeatedly in a loop. Inspect the error, verify
@@ -239,12 +239,12 @@ unless the user asks for that specific remediation.
 
 ## Message language
 
-Messages are in English unless `--lang ru` or `MODAL_COCKPIT_LANG=ru` selects Russian. Do not parse
+Messages are in English unless `--lang ru` or `MODAL_MULTI_ACCOUNT_MANAGER_LANG=ru` selects Russian. Do not parse
 message text: use `--json` output, check names and exit codes, which are the same in both languages.
 
 ## Output hygiene
 
-`modal-cockpit list`, `current` and `doctor` are designed not to print tokens.
+`modal-multi-account-manager list`, `current` and `doctor` are designed not to print tokens.
 External Modal commands may still include sensitive values in errors or object
 metadata. Review output before forwarding it, redact credentials and never paste
 full config files into chat, commits, tests or issues.

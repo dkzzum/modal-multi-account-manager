@@ -5,13 +5,13 @@ Code passes the English text to ``tr``; ``messages_ru`` maps it to Russian.
 
 from __future__ import annotations
 
-import os
 from collections.abc import Mapping
 
-from .errors import CockpitError
+from .errors import AccountManagerError
 from .messages_ru import MESSAGES as _RUSSIAN
+from .settings import environment_option
 
-LANGUAGE_ENV = "MODAL_COCKPIT_LANG"
+LANGUAGE_ENV = "MODAL_MULTI_ACCOUNT_MANAGER_LANG"
 DEFAULT_LANGUAGE = "en"
 LANGUAGES = ("en", "ru")
 
@@ -25,21 +25,22 @@ def get_language() -> str:
 def set_language(language: str) -> None:
     global _language
     if language not in LANGUAGES:
-        raise CockpitError(f"unsupported language {language!r}; choose one of: {', '.join(LANGUAGES)}")
+        raise AccountManagerError(f"unsupported language {language!r}; choose one of: {', '.join(LANGUAGES)}")
     _language = language
 
 
 def resolve_language(option: str | None = None, environ: Mapping[str, str] | None = None) -> str:
-    """Language from ``--lang``, else from ``MODAL_COCKPIT_LANG``, else English."""
+    """Language from ``--lang``, else from ``MODAL_MULTI_ACCOUNT_MANAGER_LANG``, else English."""
 
-    environ = os.environ if environ is None else environ
-    value = option if option is not None else environ.get(LANGUAGE_ENV, "")
+    if option is None:
+        source, value = environment_option(LANGUAGE_ENV, environ)
+    else:
+        source, value = "--lang", option
     value = value.strip().lower()
     if not value:
         return DEFAULT_LANGUAGE
     if value not in LANGUAGES:
-        source = "--lang" if option is not None else LANGUAGE_ENV
-        raise CockpitError(f"unsupported language {value!r} in {source}; choose one of: {', '.join(LANGUAGES)}")
+        raise AccountManagerError(f"unsupported language {value!r} in {source}; choose one of: {', '.join(LANGUAGES)}")
     return value
 
 

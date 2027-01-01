@@ -1,6 +1,6 @@
 # Security policy
 
-`modal-cockpit` handles authentication tokens. Please do not open public issues
+`modal-multi-account-manager` handles authentication tokens. Please do not open public issues
 that contain token values, encrypted account payloads, encryption keys, or full
 `~/.modal.toml` files.
 
@@ -18,8 +18,8 @@ maintainer to provide a private contact channel.
 
 The encrypted store protects against accidental disclosure when backups or
 account files are copied elsewhere. It does not protect against malicious
-software running as the same OS user: the local encryption key is stored under
-`~/.modal-cockpit`, and Modal itself requires plaintext credentials in
+software running as the same OS user: the local encryption key is stored in the account store,
+and Modal itself requires plaintext credentials in
 `~/.modal.toml` while they are in use.
 
 The tool is designed to avoid printing secrets, use restrictive permissions,
@@ -30,7 +30,7 @@ atomically.
 config per account. Each CLI and SDK process gets a `0600` file containing only
 its selected profile, inside a `0700` directory. The directory is removed on
 normal exit and handled errors. After an unclean shutdown, `doctor` reports leftover
-`profile-check-*` directories under the cockpit store.
+`profile-check-*` directories in the account store.
 
 Volume operations reuse an SDK process only within one command and one account.
 An OIDC profile stores a path and trust ID, not a backup of the identity file.
@@ -54,6 +54,6 @@ The function stages plaintext in the container's temporary directory before
 publishing a batch. Stop writers on both volumes: Modal does not provide an
 atomic compare-and-replace across the inventory, content check and write.
 
-The record of copied files (`~/.modal-cockpit/transfers/`) holds file paths, sizes
+The record of copied files (in the account store’s `transfers/` directory) holds file paths, sizes
 and SHA-256 hashes of your volumes. It is encrypted with the local key like the
 account snapshots.
