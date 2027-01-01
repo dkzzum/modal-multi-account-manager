@@ -40,12 +40,11 @@ uv tool install git+https://github.com/dkzzum/modal-multi-account-manager
 pipx install git+https://github.com/dkzzum/modal-multi-account-manager
 ```
 
-Check it and, later, update it:
+Check the installation:
 
 ```bash
 mmam --version
 mmam doctor
-uv tool upgrade modal-multi-account-manager      # or: pipx upgrade modal-multi-account-manager
 ```
 
 `doctor` tells you whether `mmam` is on `PATH` and warns when the one on `PATH` is a different version from the one you are running.
@@ -62,7 +61,15 @@ python3 -m venv .venv
 
 ### Upgrading an existing installation
 
-If you already installed the `modal-multi-account-manager` package, run the upgrade command above and update scripts to call `mmam`.
+Reinstall the package from GitHub to pick up the new command:
+
+```bash
+uv tool install --reinstall git+https://github.com/dkzzum/modal-multi-account-manager
+# or
+pipx install --force git+https://github.com/dkzzum/modal-multi-account-manager
+```
+
+Update your scripts to call `mmam`.
 
 #### Migrating from `modal-cockpit`
 
